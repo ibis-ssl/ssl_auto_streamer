@@ -51,6 +51,27 @@ def estimate_played_text(full_text: str, completion_rate: float) -> str:
     return f"{snippet}… [{int(rate * 100)}%で中断]"
 
 
+# 文末とみなす記号。これで終わっていれば一区切りついた発話だったと判断する。
+SENTENCE_ENDINGS = ("。", "！", "？", "!", "?", "」", "…")
+
+# これ未満の再生時間で切られた発話は、聞き手には断片にしか聞こえない。
+HARMFUL_PLAYED_MS_THRESHOLD = 3000
+
+
+def is_harmful_interruption(status: str, played_ms: int, transcription: str) -> bool:
+    """聞き手に「途切れた」と感じさせる中断かどうかを判定する。
+
+    中断シグナル自体は音声が鳴り終わった後に届くことも多く、その場合は無害。
+    有害なのは、短時間で切られたか、文が終わりきっていない場合。
+    """
+    if not status.startswith("interrupted"):
+        return False
+    if played_ms < HARMFUL_PLAYED_MS_THRESHOLD:
+        return True
+    text = (transcription or "").strip()
+    return bool(text) and not text.endswith(SENTENCE_ENDINGS)
+
+
 @dataclass
 class TurnContext:
     """1つの実況・応答ターンにおけるAIの活動状態を保持するコンテキスト。"""
@@ -186,6 +207,33 @@ class AiActivityLogger:
             "event": "session_end",
             "session_id": self._session_id,
             "reason": reason,
+        })
+
+    def log_dropped_stale(
+        self, event_type: str, age_sec: float, reason: str = "stale"
+    ) -> None:
+        """鮮度切れでスケジューラが破棄したイベントを記録する。
+
+        中断を減らした代償として実況が遅れていないかを後から測るために残す。
+        """
+        if not self._enabled:
+            return
+        self._write_record({
+            "event": "dropped",
+            "event_type": event_type,
+            "age_sec": round(age_sec, 2),
+            "reason": reason,
+        })
+
+    def log_chain_merged(self, steps: List[str], hold_sec: float) -> None:
+        """定型連鎖が1本のプロンプトに合流したことを記録する。"""
+        if not self._enabled:
+            return
+        self._write_record({
+            "event": "chain_merged",
+            "steps": steps,
+            "step_count": len(steps),
+            "hold_sec": round(hold_sec, 2),
         })
 
     def start_turn(
@@ -355,8 +403,13 @@ class AiActivityLogger:
         turn_id: Optional[str],
         discarded_bytes: int,
         reason: str = "barge_in",
+        discarded_ms: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
-        """割り込み（barge-inなど）による音声再生中断を記録する。"""
+        """割り込み（barge-inなど）による音声再生中断を記録する。
+
+        discarded_ms はブラウザ再生時に実際に捨てられた秒数。クライアント音声モードでは
+        サーバ側に破棄バイト数が存在しないため、これが渡されたときだけ正しい完了率が出せる。
+        """
         if not self._enabled:
             return None
 
@@ -385,8 +438,14 @@ class AiActivityLogger:
             )
             ctx.interrupt_reason = reason
             ctx.interrupted_at = now
-            ctx.audio_discarded_bytes = discarded_bytes
-            ctx.audio_played_bytes = max(0, ctx.audio_total_bytes - discarded_bytes)
+            if discarded_ms is not None:
+                # クライアント再生側から返ってきた実測値を優先する
+                ctx.audio_discarded_bytes = int(max(0.0, discarded_ms) * BYTES_PER_MS)
+            else:
+                ctx.audio_discarded_bytes = discarded_bytes
+            ctx.audio_played_bytes = max(
+                0, ctx.audio_total_bytes - ctx.audio_discarded_bytes
+            )
 
             full_text = ctx.full_transcription
             played_text = estimate_played_text(full_text, ctx.completion_rate)
@@ -410,6 +469,10 @@ class AiActivityLogger:
                 "interrupted_reason": reason,
                 "played_text_estimate": played_text,
                 "latency_to_first_audio_ms": ttfb_ms,
+                "audio_discarded_ms": int(ctx.audio_discarded_bytes / BYTES_PER_MS),
+                "harmful": is_harmful_interruption(
+                    ctx.status, ctx.audio_played_duration_ms, full_text
+                ),
             }
 
         self._write_record(record)
@@ -434,6 +497,10 @@ class AiActivityLogger:
             if ctx.status.startswith("interrupted"):
                 return None
 
+            # 同一ターンで complete が二重に呼ばれても、レコードは1件だけにする
+            if ctx.status == "completed":
+                return None
+
             ctx.status = "completed"
             ctx.completed_at = now
             ctx.audio_discarded_bytes = 0
@@ -455,11 +522,13 @@ class AiActivityLogger:
                 "transcription": full_text,
                 "audio_total_duration_ms": ctx.audio_total_duration_ms,
                 "audio_played_duration_ms": ctx.audio_played_duration_ms,
-                "completion_rate": 1.0,
+                "completion_rate": round(ctx.completion_rate, 3),
                 "status": "completed",
                 "interrupted_reason": None,
                 "played_text_estimate": full_text,
                 "latency_to_first_audio_ms": ttfb_ms,
+                "audio_discarded_ms": 0,
+                "harmful": False,
             }
 
         self._write_record(record)
