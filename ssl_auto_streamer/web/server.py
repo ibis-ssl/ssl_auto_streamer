@@ -89,6 +89,7 @@ class WebServer:
 
         self._ws_clients: Set[web.WebSocketResponse] = set()
         self._audio_output_clients: Set[web.WebSocketResponse] = set()
+        self._on_audio_discarded: Optional[Callable[[float], None]] = None
         self._commentary_history: Deque[Dict[str, Any]] = deque(maxlen=10)
         self._thought_history: Deque[Dict[str, Any]] = deque(maxlen=20)
         self._event_log: Deque[Dict[str, Any]] = deque(maxlen=20)
@@ -216,6 +217,20 @@ class WebServer:
             return
         message = self.build_audio_chunk_message(pcm_data, sample_rate, channels)
         self._fire_and_forget(self._broadcast_audio(json.dumps(message)))
+
+    def has_audio_output_clients(self) -> bool:
+        """ブラウザ側で出力音声を再生しているクライアントがいるか。
+
+        誰も再生していないのにサーバ側で再生進行を仮定すると、「まだ喋っている」と
+        誤認して実況が永久に止まる。その判定に使う。
+        """
+        return bool(self._audio_output_clients)
+
+    def set_audio_discarded_callback(
+        self, callback: Optional[Callable[[float], None]]
+    ) -> None:
+        """クライアントが破棄した音声の長さ(ms)を受け取るコールバックを登録する。"""
+        self._on_audio_discarded = callback
 
     def push_audio_control(self, action: str) -> None:
         """Push an output audio control action to subscribed clients."""
@@ -428,6 +443,17 @@ class WebServer:
                                 "enabled" if enabled else "disabled",
                                 len(self._audio_output_clients),
                             )
+                        elif msg_type == "audio_discarded":
+                            # バージインでブラウザが捨てた音声の長さ。
+                            # クライアント音声モードではサーバに破棄量が無いため、
+                            # これが唯一の実測値になる。
+                            if self._on_audio_discarded:
+                                try:
+                                    self._on_audio_discarded(
+                                        float(data.get("discarded_ms") or 0.0)
+                                    )
+                                except Exception:
+                                    logger.debug("audio_discarded callback failed")
                         elif msg_type == "overlay_control":
                             await self._broadcast(msg.data)
                         elif msg_type == "user_text":
