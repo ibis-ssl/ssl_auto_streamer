@@ -159,9 +159,9 @@ def test_world_model_reader_handles_possible_goal_and_review():
     writer = WorldModelWriter()
     reader = WorldModelReader(writer)
 
-    # Reflex priority
+    # 得点に関わる事象は、実況中でも割り込んでよい最上位の優先度になる
     pg_req = reader.generate_reflex("POSSIBLE_GOAL", {"by_team": "blue"})
-    assert pg_req.priority == 2
+    assert pg_req.priority == 3
     assert "ゴール判定中" in reader.to_gemini_json(pg_req)
 
     # When under review, analyst generates goal_under_review

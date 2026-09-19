@@ -21,6 +21,41 @@ class CommentaryMode(Enum):
     ANALYST = "analyst"
 
 
+# 発話中でも割り込んでよい事象。ここに入れるのは「聞き手が驚くべきこと」だけ。
+# 定型のセットプレー遷移を入れると、実況が途切れ続ける原因になる。
+INTERRUPTING_EVENTS = (
+    "GOAL",
+    "POSSIBLE_GOAL",
+    "INVALID_GOAL",
+    "RED_CARD",
+    "PENALTY",
+    "EMERGENCY_STOP",
+    "GAME_END",
+    "HALF_TIME",
+)
+
+# 重要だが、今の発話を止めてまで伝える必要はない事象。
+IMPORTANT_EVENTS = (
+    "FOUL",
+    "YELLOW_CARD",
+    "KICKOFF",
+    "FREE_KICK",
+    "BALL_PLACEMENT",
+    "BALL_PLACEMENT_FAILED",
+    "FAST_SHOT",
+    "SAVE",
+    "PENALTY_KICK_FAILED",
+)
+
+DEFAULT_EVENT_PRIORITY = 1
+
+EVENT_PRIORITIES = {
+    **{name: 3 for name in INTERRUPTING_EVENTS},
+    **{name: 2 for name in IMPORTANT_EVENTS},
+    "BALL_OUT": 0,
+}
+
+
 @dataclass
 class CommentaryRequest:
     """Request for commentary generation."""
@@ -203,27 +238,7 @@ class WorldModelReader:
         """Generate reflex-mode commentary for an event."""
         context = self._writer.get_context()
 
-        priority = 1
-        if event_type in [
-            "GOAL",
-            "POSSIBLE_GOAL",
-            "FAST_SHOT",
-            "SAVE",
-            "FOUL",
-            "KICKOFF",
-            "PENALTY",
-            "FREE_KICK",
-            "BALL_PLACEMENT",
-            "BALL_PLACEMENT_FAILED",
-            "INVALID_GOAL",
-            "PENALTY_KICK_FAILED",
-            "EMERGENCY_STOP",
-            "YELLOW_CARD",
-            "RED_CARD",
-        ]:
-            priority = 2
-        elif event_type in ["BALL_OUT"]:
-            priority = 0
+        priority = EVENT_PRIORITIES.get(event_type, DEFAULT_EVENT_PRIORITY)
 
         return CommentaryRequest(
             mode=CommentaryMode.REFLEX,

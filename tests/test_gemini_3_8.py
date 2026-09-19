@@ -229,8 +229,12 @@ def test_switch_model():
     asyncio.run(_test())
 
 
-def test_barge_in_modes_behavior():
-    """Verify auto vs rule_based barge-in behavior during active speech."""
+def test_scheduler_gates_speech_and_allows_goal_barge_in():
+    """発話中は喋らせず、得点だけが割り込むこと。
+
+    旧実装は barge_in=auto のとき発話中でも即送信していた。Live API は新しい turn を
+    受け取った時点で生成中のターンを切るので、これが中断の直接の原因だった。
+    """
     import asyncio
     from ssl_auto_streamer.app import CommentaryApp
     from ssl_auto_streamer.event_detector import DetectedEvent
@@ -238,56 +242,127 @@ def test_barge_in_modes_behavior():
     async def _test():
         config = {
             "gemini": {"api_key": "dummy"},
-            "commentary": {"barge_in": "auto", "interrupt_priority_threshold": 2},
+            "commentary": {
+                "barge_in": "scheduler",
+                "chain_hold_window": 0.05,
+                "max_chain_hold": 0.1,
+            },
             "web": {"enabled": False},
         }
         app = CommentaryApp(config)
-        assert app._barge_in_mode == "auto"
 
         app._connected = True
         app._streaming = True
-        app._gemini_client._is_generating = True  # simulate speaking
+        app._gemini_client._is_generating = True  # 発話中を模擬
 
-        sent_payloads = []
+        sent = []
 
         async def mock_send_reflex(payload, priority):
-            sent_payloads.append((payload, priority))
+            sent.append((payload, priority))
 
         app._send_reflex = mock_send_reflex
+        app._scheduler.start()
 
-        # In auto mode, low priority event (PASS, priority=1) is NOT dropped, delegated to Gemini
-        ev = DetectedEvent(
-            event_type="PASS",
-            position=(0.0, 0.0),
-            ball_speed=2.0,
-            confidence=1.0,
-            metadata={},
+        def fire(event_type, **meta):
+            app._on_detected_event(
+                DetectedEvent(
+                    event_type=event_type,
+                    position=(0.0, 0.0),
+                    ball_speed=0.0,
+                    confidence=1.0,
+                    metadata=meta,
+                )
+            )
+
+        # 発話中に届いた通常イベントは、送信されずに保留される
+        fire("PASS")
+        await asyncio.sleep(0.3)
+        assert sent == [], "発話中に turn を送ると、その発話自身が切られる"
+
+        # 得点は発話中でも即座に割り込む
+        fire("GOAL", by_team="blue")
+        await asyncio.sleep(0.1)
+        assert len(sent) == 1, "GOAL は待たせてはいけない"
+
+        # バージインで切られた「古いターン」の完了通知が遅れて届いても、
+        # 今要求したばかりの GOAL 実況のガードを解除してはいけない。
+        # 解除すると、鳴り出す前のゴール実況をさらに潰すことになる。
+        # 実クライアントは interrupted / turnComplete の受信時に is_generating を
+        # False にするので、そこまで含めて再現する。
+        app._gemini_client._is_generating = False
+        app._on_gemini_interrupted()
+        app._on_turn_complete()
+        fire("STOP")
+        await asyncio.sleep(0.3)
+        assert len(sent) == 1, (
+            "切られた側の完了通知で、新しい要求のガードが外れている"
         )
-        app._on_detected_event(ev)
-        await asyncio.sleep(0.01)
-        assert len(sent_payloads) == 1
 
-        # Switch to rule_based mode
-        app._barge_in_mode = "rule_based"
-        app._last_commentary_time.clear()
-        app._last_request_time = 0.0
+        # 応答が返らないうちは、次の turn も送らない
+        # （Gemini は応答開始まで1秒前後かかり、その間に送ると即座に切られる）
+        fire("PASS")
+        await asyncio.sleep(0.3)
+        assert len(sent) == 1, "応答待ちの間に turn を送ってはいけない"
 
-        # In rule_based mode, priority=1 is dropped during active speech
-        app._on_detected_event(ev)
-        await asyncio.sleep(0.01)
-        assert len(sent_payloads) == 1  # Still 1, dropped!
+        # 音声が実際に返り、そのターンが完了すれば次を喋れるようになる
+        app._on_audio_received(b"\x00" * 1000)
+        app._on_turn_complete()
+        fire("HALT")
+        await asyncio.sleep(0.3)
+        assert len(sent) == 2
 
-        # High priority event (FAST_SHOT / GOAL, priority>=2) triggers barge-in
-        shot_ev = DetectedEvent(
-            event_type="FAST_SHOT",
-            position=(2.0, 0.0),
-            ball_speed=6.0,
-            confidence=1.0,
-            metadata={},
-        )
-        app._on_detected_event(shot_ev)
-        await asyncio.sleep(0.01)
-        assert len(sent_payloads) == 2  # Dispatched!
+        await app._scheduler.stop()
+
+    asyncio.run(_test())
+
+
+def test_setplay_chain_is_narrated_as_one_turn():
+    """ファール→ストップ→ボールプレイスメントが1本の実況にまとまること。"""
+    import asyncio
+    import json
+    from ssl_auto_streamer.app import CommentaryApp
+    from ssl_auto_streamer.event_detector import DetectedEvent
+
+    async def _test():
+        config = {
+            "gemini": {"api_key": "dummy"},
+            "commentary": {
+                "barge_in": "scheduler",
+                "chain_hold_window": 0.1,
+                "max_chain_hold": 1.0,
+            },
+            "web": {"enabled": False},
+        }
+        app = CommentaryApp(config)
+        app._connected = True
+        app._streaming = True
+
+        sent = []
+
+        async def mock_send_reflex(payload, priority):
+            sent.append(json.loads(payload))
+
+        app._send_reflex = mock_send_reflex
+        app._scheduler.start()
+
+        for event_type in ("FOUL", "STOP", "BALL_PLACEMENT"):
+            app._on_detected_event(
+                DetectedEvent(
+                    event_type=event_type,
+                    position=(0.0, 0.0),
+                    ball_speed=0.0,
+                    confidence=1.0,
+                    metadata={"by_team": "blue"},
+                )
+            )
+            await asyncio.sleep(0.02)
+
+        await asyncio.sleep(0.5)
+        await app._scheduler.stop()
+
+        assert len(sent) == 1, f"連鎖は1本にまとまるべき: {sent}"
+        assert sent[0]["mode"] == "reflex_chain"
+        assert sent[0]["steps"] == ["FOUL", "STOP", "BALL_PLACEMENT"]
 
     asyncio.run(_test())
 
@@ -328,7 +403,12 @@ def test_autonomous_commentary_app_integration():
     async def _test():
         config = {
             "gemini": {"api_key": "dummy"},
-            "commentary": {"mode": "auto", "barge_in": "auto"},
+            "commentary": {
+                "mode": "auto",
+                "barge_in": "scheduler",
+                "chain_hold_window": 0.05,
+                "max_chain_hold": 0.1,
+            },
             "web": {"enabled": False},
         }
         app = CommentaryApp(config)
@@ -343,6 +423,7 @@ def test_autonomous_commentary_app_integration():
             sent_payloads.append((payload, priority))
 
         app._send_reflex = mock_send_reflex
+        app._scheduler.start()
 
         # Trigger a stoppage event (STOP)
         stop_ev = DetectedEvent(
@@ -353,7 +434,8 @@ def test_autonomous_commentary_app_integration():
             metadata={"command": "STOP"},
         )
         app._on_detected_event(stop_ev)
-        await asyncio.sleep(0.01)
+        # 連鎖の後続を待つホールド窓が閉じるまで待つ
+        await asyncio.sleep(0.4)
 
         assert len(sent_payloads) == 1
         payload_str, priority = sent_payloads[0]
@@ -365,5 +447,7 @@ def test_autonomous_commentary_app_integration():
         # Test Web config update updates _commentary_mode
         app._on_web_config_update({"commentary": {"mode": "rule_based"}})
         assert app._commentary_mode == "rule_based"
+
+        await app._scheduler.stop()
 
     asyncio.run(_test())

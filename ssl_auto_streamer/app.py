@@ -7,6 +7,7 @@
 """CommentaryApp - asyncio-based SSL commentary application."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -41,6 +42,11 @@ from ssl_auto_streamer.audio_mode import (
     uses_client_audio,
     uses_server_audio,
 )
+from ssl_auto_streamer.commentary import (
+    SETPLAY_CHAIN,
+    SpeechRequest,
+    SpeechScheduler,
+)
 from ssl_auto_streamer.event_detector import EventDetector, DetectedEvent
 from ssl_auto_streamer.ssl.tracker_client import TrackerClient
 from ssl_auto_streamer.ssl.gc_client import GCClient
@@ -49,6 +55,18 @@ from ssl_auto_streamer.logger import AiActivityLogger
 from ssl_auto_streamer.web.server import WebServer
 
 logger = logging.getLogger(__name__)
+
+# ブラウザ側の再生予定をこれ以上先まで積み上げない。WebSocket の取りこぼしなどで
+# 予定だけが伸び続け、「ずっと発話中」と誤認して実況が止まるのを防ぐ保険。
+MAX_CLIENT_PLAYBACK_LOOKAHEAD = 30.0
+
+# 発話を要求してから応答が来るまでの猶予。実測の初音レイテンシは中央値 1.1 秒、
+# ツール実行を挟むと数秒かかる。これを過ぎたら応答なしとみなして詰まりを解く。
+TURN_RESPONSE_TIMEOUT = 15.0
+
+# 同一 referee パケット由来であることを示す内部メタデータキー。
+# Gemini へ送るペイロードには載せない。
+REFEREE_PACKET_SEQ_KEY = "_referee_packet_seq"
 
 
 class CommentaryApp:
@@ -66,6 +84,9 @@ class CommentaryApp:
         gemini_cfg = config.get("gemini", {})
         audio_cfg = config.get("audio", {})
         commentary_cfg = config.get("commentary", {})
+        # 発話スケジューラの生成で使うため、ここで先に読む
+        self._chain_hold_window = float(commentary_cfg.get("chain_hold_window", 2.0))
+        self._max_chain_hold = float(commentary_cfg.get("max_chain_hold", 4.0))
         analysis_agent_cfg = config.get("analysis_agent", {})
 
         raw_audio_output_mode = audio_cfg.get("output_mode", DEFAULT_AUDIO_OUTPUT_MODE)
@@ -162,6 +183,18 @@ class CommentaryApp:
             end_callback=self._on_tool_call_end,
         )
 
+        # 発話スケジューラ: イベントの検知と「いつ喋らせるか」を切り離す
+        self._scheduler = SpeechScheduler(
+            send_context=self._gemini_client.send_context,
+            send_turn=self._send_scheduled_turn,
+            is_speaking=lambda: self._is_speaking,
+            clear_audio=self._on_scheduler_barge_in,
+            on_dropped=self._ai_logger.log_dropped_stale,
+            on_chain_merged=self._ai_logger.log_chain_merged,
+            hold_window=self._chain_hold_window,
+            max_chain_hold=self._max_chain_hold,
+        )
+
         # Visual Streamer for Gemini 3.8 Live
         visual_cfg = gemini_cfg.get("visual_stream", {})
         self._visual_stream_enabled = visual_cfg.get("enabled", True)
@@ -212,7 +245,7 @@ class CommentaryApp:
         self._barge_in_mode = commentary_cfg.get("barge_in", "auto")
         self._commentary_mode = commentary_cfg.get("mode", "auto")
         self._interrupt_priority_threshold = commentary_cfg.get(
-            "interrupt_priority_threshold", 2
+            "interrupt_priority_threshold", 3
         )
         self._auto_start = bool(commentary_cfg.get("auto_start", False))
 
@@ -220,6 +253,21 @@ class CommentaryApp:
         self._connected = False
         self._streaming = False
         self._last_event_time: float = time.time()
+        # ブラウザ側で音声が鳴り終わる予定時刻（client 出力モード用）
+        self._client_playback_deadline: float = 0.0
+        # 同一 referee パケットから出たイベントを1つの流れとして束ねるための連番
+        self._referee_packet_seq: int = 0
+        # ブラウザから報告された、直近のバージインで捨てられた音声の長さ(ms)
+        self._last_client_discarded_ms: Optional[float] = None
+        # 直近で音声が鳴り終わった時刻。アナリストの沈黙判定の基準に使う。
+        self._last_utterance_end: float = time.time()
+        # 直近に送ったチーム情報のハッシュ。同一内容の再送を防ぐ。
+        self._last_team_update_fingerprint: Optional[str] = None
+        # 発話を要求した時刻。応答が返るまでの空白期間を「発話中」として扱うために使う。
+        self._turn_requested_at: float = 0.0
+        # 直近の要求に対して音声が返り始めたか。バージイン直後に届く「切られた側」の
+        # 完了通知で、新しい要求のガードまで解除してしまうのを防ぐ。
+        self._audio_since_request: bool = False
         self._reconnect_attempts = 0
         self._max_reconnect_attempts = 10
         self._next_reconnect_time: float = 0.0
@@ -255,6 +303,9 @@ class CommentaryApp:
                 on_run_pytest=self.run_pytest_suite,
                 ai_logger=self._ai_logger,
                 visual_streamer=self._visual_streamer,
+            )
+            self._web_server.set_audio_discarded_callback(
+                self._on_client_audio_discarded
             )
 
         if uses_client_audio(self._audio_output_mode) and self._web_server is None:
@@ -408,6 +459,7 @@ class CommentaryApp:
             discarded_bytes = self._audio_output.clear_buffer()
         if uses_client_audio(self._audio_output_mode) and self._web_server:
             self._web_server.push_audio_control("clear")
+        self._client_playback_deadline = 0.0
         return discarded_bytes
 
     def _play_audio_output(self, pcm_data: bytes) -> None:
@@ -420,6 +472,26 @@ class CommentaryApp:
                 sample_rate=self._audio_sample_rate,
                 channels=1,
             )
+            self._advance_client_playback_clock(len(pcm_data))
+
+    def _advance_client_playback_clock(self, pcm_bytes: int) -> None:
+        """ブラウザ側の再生終了予定時刻を進める。
+
+        Gemini は実時間より速く音声を送ってくるため、送信済み＝再生済みではない。
+        ブラウザの audio-output.js は受け取った順に隙間なく詰めて再生するので、
+        同じ式をサーバでも持てば「まだ鳴っているか」が分かる。これが無いと
+        発話中の判定ができず、自分の実況を自分で潰し続けることになる。
+        """
+        if not self._web_server or not self._web_server.has_audio_output_clients():
+            # 誰も再生していないなら進めない。進めると永久に「発話中」になる。
+            self._client_playback_deadline = 0.0
+            return
+        duration = pcm_bytes / float(self._audio_sample_rate * 2)
+        now = time.time()
+        base = max(now, self._client_playback_deadline)
+        self._client_playback_deadline = min(
+            base + duration, now + MAX_CLIENT_PLAYBACK_LOOKAHEAD
+        )
 
     def _flush_audio_output(self) -> None:
         """Flush server-side tail audio when the selected mode uses it."""
@@ -429,11 +501,61 @@ class CommentaryApp:
     @property
     def _is_speaking(self) -> bool:
         """Return True if Gemini is generating or audio is currently playing."""
+        if self._is_awaiting_response:
+            return True
         if self._gemini_client.is_generating:
             return True
         if uses_server_audio(self._audio_output_mode) and self._audio_output.is_playing:
             return True
+        if self._client_playback_remaining > 0.0:
+            return True
         return False
+
+    def _mark_turn_requested(self) -> None:
+        """発話を要求したことを記録する。応答が返るまでは「発話中」とみなす。"""
+        self._turn_requested_at = time.time()
+        self._audio_since_request = False
+
+    def _clear_turn_guard(self) -> None:
+        """応答待ちガードを解除する。
+
+        バージインの直後には、切り捨てた側のターンの interrupted / turnComplete が
+        遅れて届く。まだ音声が返ってきていないなら、それは「今要求したターン」のもの
+        ではないので解除しない。解除すると、鳴り出す前の発話をさらに潰してしまう。
+        """
+        if not self._audio_since_request:
+            return
+        self._turn_requested_at = 0.0
+        self._audio_since_request = False
+
+    @property
+    def _is_awaiting_response(self) -> bool:
+        """発話を要求したが、まだ最初の音声が返ってきていない状態か。
+
+        Gemini は応答開始までに1秒前後かかる。その間 is_generating は False のままなので、
+        ここを見ないと「誰も喋っていない」と誤判定して次の turn を送り、
+        返ってきたばかりの発話を即座に潰してしまう。
+        """
+        if self._turn_requested_at <= 0.0:
+            return False
+        if time.time() - self._turn_requested_at > TURN_RESPONSE_TIMEOUT:
+            # 応答が来ないまま固まるのを防ぐ
+            return False
+        return True
+
+    @property
+    def _client_playback_remaining(self) -> float:
+        """ブラウザ側でまだ鳴り終わっていない音声の残り秒数。"""
+        if not uses_client_audio(self._audio_output_mode):
+            return 0.0
+        if not self._web_server or not self._web_server.has_audio_output_clients():
+            return 0.0
+        return max(0.0, self._client_playback_deadline - time.time())
+
+    @property
+    def speaking_remaining(self) -> float:
+        """今の発話が終わるまでのおおよその秒数。"""
+        return self._client_playback_remaining
 
     def _set_audio_output_mode(self, raw_mode: object) -> None:
         """Apply audio output mode changes without restarting the app."""
@@ -481,6 +603,7 @@ class CommentaryApp:
                 thinking_level=self._gemini_client._config.thinking_level,
             )
             self._start_audio_output()
+            self._scheduler.start()
             logger.info(
                 "Connected to Gemini API, audio output mode=%s",
                 self._audio_output_mode,
@@ -509,6 +632,7 @@ class CommentaryApp:
                 self._previous_turn_id = self._current_turn_id
                 self._current_turn_id = turn_id
                 await self._gemini_client.set_thinking_level(ThinkingLevel.MEDIUM)
+                self._mark_turn_requested()
                 await self._gemini_client.send_text(startup_msg)
         else:
             logger.warning("Failed to connect to Gemini API")
@@ -525,6 +649,7 @@ class CommentaryApp:
         self._streaming = False
         self._connected = False
         self._initial_context_sent = False
+        await self._scheduler.stop()
         self._writer.reset()
         self._event_detector.reset()
         self._reconnect_attempts = 0
@@ -837,6 +962,8 @@ class CommentaryApp:
         if self._replay_task and not self._replay_task.done():
             self._replay_task.cancel()
 
+        await self._scheduler.stop()
+
         self._tracker_client.stop()
         self._gc_client.stop()
         self._vision_client.stop()
@@ -906,7 +1033,16 @@ class CommentaryApp:
             self._writer.update_from_referee(referee)
             self._check_team_names_from_referee(referee)
             events = self._event_detector.update_from_referee(referee)
+            if events:
+                # 同じパケットから出たイベント（例: FOUL と YELLOW_CARD）は
+                # ひと続きの出来事なので、同じ連番を付けて1本の実況にまとめる。
+                self._referee_packet_seq += 1
             for event in events:
+                # 連番は referee 由来のイベントにだけ付ける。トラッカー由来の
+                # PASS などに付けると、無関係なプレーまで束ねてしまう。
+                if event.metadata is None:
+                    event.metadata = {}
+                event.metadata[REFEREE_PACKET_SEQ_KEY] = self._referee_packet_seq
                 self._on_detected_event(event)
         except Exception:
             self._log_callback_error("referee", "Referee message processing error")
@@ -936,6 +1072,8 @@ class CommentaryApp:
         if event.metadata:
             # Convert team color keys to readable names if present.
             metadata = dict(event.metadata)
+            # スケジューラ用の内部キーは Gemini へのペイロードに載せない
+            metadata.pop(REFEREE_PACKET_SEQ_KEY, None)
             for team_key_field, team_name_field in (
                 ("by_team", "by_team_name"),
                 ("team", "team_name"),
@@ -975,98 +1113,63 @@ class CommentaryApp:
         if not self._connected or not self._streaming:
             return
 
-        # Check cooldown
         current_time = time.time()
-        cooldown = self._event_cooldowns.get(event.event_type, 1.0)
-        last_time = self._last_commentary_time.get(event.event_type, 0.0)
-
-        if current_time - last_time < cooldown:
-            logger.info(f"Skipping {event.event_type} (cooldown)")
-            return
 
         # ゴール審議中（VAR/判定確認中）の停止イベント（STOP/HALT）は審議の一部であるためリフレックス実況をスキップ
         if self._writer.is_goal_under_review() and event.event_type in ("STOP", "HALT"):
             logger.info(f"Skipping {event.event_type} (goal is currently under review)")
             return
 
+        # 種別クールダウン。ただし直前の実況に続く定型遷移は免除する。
+        # ここで落とすと、合流プロンプトが不完全な連鎖を語ることになる。
+        if not self._continues_open_chain(event.event_type):
+            cooldown = self._event_cooldowns.get(event.event_type, 1.0)
+            last_time = self._last_commentary_time.get(event.event_type, 0.0)
+            if current_time - last_time < cooldown:
+                logger.info(f"Skipping {event.event_type} (cooldown)")
+                return
+
         # Generate reflex commentary
-        prev_mode = self._reader.get_mode()
         self._reader.set_mode(CommentaryMode.REFLEX)
         request = self._reader.generate_reflex(event.event_type, event_data)
 
-        if self._commentary_mode == "auto" and event.event_type in (
-            "STOP",
-            "HALT",
-            "TIMEOUT",
-            "BALL_PLACEMENT",
+        if (
+            self._commentary_mode == "auto"
+            and event.event_type in ("STOP", "HALT", "TIMEOUT", "BALL_PLACEMENT")
+            and not self._continues_open_chain(event.event_type)
         ):
-            # 自律解説モード: 停止の事実を伝えた後、不自然な沈黙を作らず自律的に解説を展開させる
+            # 自律解説モード: 停止の事実を伝えた後、不自然な沈黙を作らず自律的に解説を展開させる。
+            # 連鎖に合流する場合は合流側の指示が入るので、ここで重ねると冗長な独白になる。
             request.event_data["autonomous_analysis"] = True
             request.event_data["instruction"] = (
                 f"{event.event_type}により試合が一時停止しました。状況を伝えた後、不自然な沈黙を作らず、"
                 f"直前のプレーや両チームのポジショニング・戦況を自律して2〜3文で解説してください。"
             )
 
-        # 直前リクエストとの短時間競合ガード（0.8秒以内）: 新イベントの優先度が直前以下かつ低優先度ならスキップ
-        if (
-            current_time - self._last_request_time < 0.8
-            and request.priority <= self._last_request_priority
-            and request.priority < 2
-        ):
-            logger.info(
-                f"Skipping {event.event_type} (rapid succession: prio {request.priority} <= last prio {self._last_request_priority})"
-            )
+        if request.priority < 1:
             return
 
-        if request.priority >= 1:
-            if self._is_speaking:
-                if self._barge_in_mode == "auto":
-                    # Gemini 3.8 Live による自動判断:
-                    # 発話中であってもイベントをドロップせず Gemini へストリーミング送信する。
-                    # クライアント側で事前に音声を破棄せず、Gemini が interrupted シグナルを
-                    # 返してきた際に _on_gemini_interrupted() で音声バッファをクリアする。
-                    logger.info(
-                        f"Event {event.event_type} during speech delegated to Gemini 3.8 Live auto barge-in"
-                    )
-                elif (
-                    request.priority >= self._interrupt_priority_threshold
-                    or prev_mode == CommentaryMode.ANALYST
-                ):
-                    logger.info(
-                        f"Barge-in triggered by {event.event_type} (priority={request.priority})"
-                    )
-                    discarded = self._clear_audio_output()
-                    self._ai_logger.log_utterance_interrupted(
-                        self._current_turn_id,
-                        discarded,
-                        reason=f"barge_in_by_{event.event_type}",
-                    )
-                else:
-                    logger.info(
-                        f"Skipping {event.event_type} (currently speaking, prio {request.priority} < threshold {self._interrupt_priority_threshold})"
-                    )
-                    return
+        # 送信タイミングはスケジューラに委ねる。ここで直接送ると、
+        # 発話中のターンを毎回キャンセルしてしまう（Live API の仕様）。
+        payload = json.loads(self._reader.to_gemini_json(request))
+        self._last_request_time = current_time
+        self._last_request_priority = request.priority
+        self._last_commentary_time[event.event_type] = current_time
 
-            json_payload = self._reader.to_gemini_json(request)
-            turn_id = self._ai_logger.start_turn(
-                trigger_type="reflex",
-                event_type=event.event_type,
-                priority=request.priority,
-                payload=json_payload,
+        speech_request = SpeechRequest(
+            event_type=event.event_type,
+            priority=request.priority,
+            payload=payload,
+            trigger="reflex",
+            packet_seq=(event.metadata or {}).get(REFEREE_PACKET_SEQ_KEY),
+            next_command=(event.metadata or {}).get("next_command"),
+        )
+        self._fire_and_forget(self._scheduler.submit(speech_request))
+
+        if self._web_server:
+            self._web_server.push_commentary(
+                f"[{event.event_type}] {event_data.get('metadata', {}).get('team', '')}"
             )
-            self._previous_turn_id = self._current_turn_id
-            self._current_turn_id = turn_id
-            self._last_request_time = current_time
-            self._last_request_priority = request.priority
-            logger.info(
-                f"Sending reflex commentary for {event.event_type} (turn={turn_id})"
-            )
-            asyncio.create_task(self._send_reflex(json_payload, request.priority))
-            self._last_commentary_time[event.event_type] = current_time
-            if self._web_server:
-                self._web_server.push_commentary(
-                    f"[{event.event_type}] {event_data.get('metadata', {}).get('team', '')}"
-                )
 
     async def _analyst_check_loop(self) -> None:
         """Periodic loop to check if analyst commentary should be triggered."""
@@ -1079,7 +1182,20 @@ class CommentaryApp:
             if self._is_speaking:
                 continue
 
-            silence_duration = time.time() - self._last_event_time
+            # スケジューラが実況待ちを抱えているなら、割り込む形になるので起動しない
+            if self._scheduler.has_pending():
+                continue
+
+            # プレースメント中など、数秒以内に次のコマンドが来ると分かっている間は
+            # 長い解説を始めない。始めても必ず途中で切られる。
+            if self._writer.is_transition_imminent():
+                continue
+
+            # 沈黙は「最後にイベントが来てから」ではなく「実際に音が止まってから」測る。
+            # 前者だとブラウザでまだ再生中でもアナリストが動き出してしまう。
+            silence_duration = time.time() - max(
+                self._last_event_time, self._last_utterance_end
+            )
             if silence_duration > self._analyst_threshold:
                 if self._reader.get_mode() != CommentaryMode.ANALYST:
                     self._reader.set_mode(CommentaryMode.ANALYST)
@@ -1105,6 +1221,7 @@ class CommentaryApp:
                                 await self._gemini_client.send_image(
                                     frame_bytes, mime_type="image/jpeg"
                                 )
+                        self._mark_turn_requested()
                         await self._gemini_client.send_text(json_payload)
                         if self._web_server:
                             self._web_server.push_commentary("[アナリスト実況]")
@@ -1205,6 +1322,8 @@ class CommentaryApp:
         """Called when Gemini Live API signals output speech was interrupted."""
         logger.info("Gemini server interrupted output speech")
         discarded = self._clear_audio_output()
+        self._last_utterance_end = time.time()
+        self._clear_turn_guard()
         target_turn_id = self._current_turn_id
         if self._current_turn_id:
             curr = self._ai_logger.get_turn(self._current_turn_id)
@@ -1221,7 +1340,9 @@ class CommentaryApp:
                 target_turn_id,
                 discarded,
                 reason="server_interrupted",
+                discarded_ms=self._last_client_discarded_ms,
             )
+        self._last_client_discarded_ms = None
 
     def _on_tool_call_start(
         self, call_id: str, name: str, args: Dict[str, Any]
@@ -1256,6 +1377,8 @@ class CommentaryApp:
 
     def _on_audio_received(self, pcm_data: bytes) -> None:
         """Handle received audio from Gemini (audio mode)."""
+        # 要求した発話が実際に始まった印。以降に届く完了通知は、この要求のものとみなせる。
+        self._audio_since_request = True
         self._ai_logger.log_audio_received(self._current_turn_id, len(pcm_data))
         self._play_audio_output(pcm_data)
 
@@ -1274,6 +1397,10 @@ class CommentaryApp:
     def _on_turn_complete(self) -> None:
         """Handle end of Gemini turn."""
         self._flush_audio_output()
+        # 生成完了 != 再生完了。ブラウザにはまだ数秒分が残っているので、
+        # 沈黙の起点は「鳴り終わる時刻」に合わせる。
+        self._last_utterance_end = max(time.time(), self._client_playback_deadline)
+        self._clear_turn_guard()
         self._ai_logger.log_utterance_complete(self._current_turn_id)
         if self._web_server:
             self._web_server.push_turn_complete(self._current_turn_id)
@@ -1296,16 +1423,72 @@ class CommentaryApp:
         )
         logger.info("Sending initial context to Gemini")
         payload = f"[SYSTEM CONTEXT]\n{context}"
-        turn_id = self._ai_logger.start_turn(
+        self._ai_logger.start_turn(
             trigger_type="initial_context",
             priority=0,
             payload=payload,
         )
-        self._current_turn_id = turn_id
         await self._gemini_client.set_thinking_level(ThinkingLevel.MINIMAL)
-        await self._gemini_client.send_text(payload)
+        # これは前提知識であって実況の依頼ではない。発話を要求すると、
+        # 直後に来る最初のイベント実況とぶつかって互いを潰し合う。
+        await self._gemini_client.send_context(payload)
         self._initial_context_sent = True
         self._last_request_time = time.time()
+
+    def _continues_open_chain(self, event_type: str) -> bool:
+        """このイベントが、スケジューラが抱えている連鎖の続きかどうか。
+
+        続きであればクールダウンや自律解説の注入を免除する。免除しないと
+        連鎖の途中が欠けたまま合流プロンプトが作られる。
+        """
+        last = self._scheduler.last_chain_event_type
+        if not last:
+            return False
+        return event_type in SETPLAY_CHAIN.get(last, set())
+
+    def _on_scheduler_barge_in(self) -> None:
+        """スケジューラが重要事象で割り込むときに、再生中の音声を捨てる。"""
+        discarded = self._clear_audio_output()
+        if self._current_turn_id:
+            self._ai_logger.log_utterance_interrupted(
+                self._current_turn_id,
+                discarded,
+                reason="barge_in_by_priority",
+                discarded_ms=self._last_client_discarded_ms,
+            )
+        self._last_client_discarded_ms = None
+
+    async def _send_scheduled_turn(self, payload: str, priority: int) -> None:
+        """スケジューラが「今喋ってよい」と判断したタイミングで Gemini に発話させる。"""
+        try:
+            parsed = json.loads(payload)
+        except json.JSONDecodeError:
+            parsed = {"raw": payload}
+
+        if parsed.get("mode") == "reflex_chain":
+            event_type = "+".join(parsed.get("steps", [])) or "CHAIN"
+        else:
+            event_type = (parsed.get("event") or {}).get("type")
+
+        turn_id = self._ai_logger.start_turn(
+            trigger_type="reflex",
+            event_type=event_type,
+            priority=priority,
+            payload=parsed,
+        )
+        self._previous_turn_id = self._current_turn_id
+        self._current_turn_id = turn_id
+        self._mark_turn_requested()
+        logger.info(f"Sending commentary for {event_type} (turn={turn_id})")
+        await self._send_reflex(payload, priority)
+
+    def _on_client_audio_discarded(self, discarded_ms: float) -> None:
+        """ブラウザが実際に捨てた音声の長さを受け取る。
+
+        クライアント音声モードではサーバ側に破棄量が存在しないため、
+        これが無いと中断がどれだけ耳障りだったかを測れない。
+        """
+        self._last_client_discarded_ms = discarded_ms
 
     async def _send_reflex(self, payload: str, priority: int) -> None:
         level = ThinkingLevel.MINIMAL if priority == 0 else ThinkingLevel.LOW
@@ -1348,6 +1531,16 @@ class CommentaryApp:
         self._interrupt_priority_threshold = commentary_cfg.get(
             "interrupt_priority_threshold", self._interrupt_priority_threshold
         )
+        self._chain_hold_window = float(
+            commentary_cfg.get("chain_hold_window", self._chain_hold_window)
+        )
+        self._max_chain_hold = float(
+            commentary_cfg.get("max_chain_hold", self._max_chain_hold)
+        )
+        self._scheduler.update_config(
+            hold_window=self._chain_hold_window,
+            max_chain_hold=self._max_chain_hold,
+        )
         self._set_audio_output_mode(
             audio_cfg.get("output_mode", self._audio_output_mode)
         )
@@ -1359,6 +1552,13 @@ class CommentaryApp:
             return
 
         blue_name, yellow_name = self._writer.get_team_names()
+
+        # チーム名が未解決のまま送ると「不明なチーム」を延々と通知し続けることになる。
+        # 実ログでは1セッションで333回送られ、そのたびに実況を潰していた。
+        if self._is_unresolved_team(blue_name) and self._is_unresolved_team(yellow_name):
+            logger.debug("Skipping team update (both teams still unresolved)")
+            return
+
         update: Dict[str, Any] = {
             "type": "team_update",
             "instruction": "チーム情報が更新されました。以降の実況ではこのチーム名（reading）を使用してください。",
@@ -1384,11 +1584,32 @@ class CommentaryApp:
         }
 
         update_json = json.dumps(update, ensure_ascii=False, indent=2)
-        turn_id = self._ai_logger.start_turn(
+
+        # 同じ内容を繰り返し送らない
+        fingerprint = hashlib.sha1(update_json.encode("utf-8")).hexdigest()
+        if fingerprint == self._last_team_update_fingerprint:
+            logger.debug("Skipping team update (identical to the previous one)")
+            return
+        self._last_team_update_fingerprint = fingerprint
+
+        self._ai_logger.start_turn(
             trigger_type="team_update",
             priority=0,
             payload=update,
         )
-        self._current_turn_id = turn_id
         await self._gemini_client.set_thinking_level(ThinkingLevel.MINIMAL)
-        await self._gemini_client.send_text(f"[TEAM UPDATE]\n{update_json}")
+        # 発話を要求しない文脈更新として送る。turn_complete=False なので
+        # 実況中に届いても中断しない。
+        await self._gemini_client.send_context(f"[TEAM UPDATE]\n{update_json}")
+
+    @staticmethod
+    def _is_unresolved_team(name: Optional[str]) -> bool:
+        """GC からチーム名がまだ取れていない状態か。"""
+        if not name:
+            return True
+        return name in (
+            DEFAULT_BLUE_TEAM_NAME,
+            DEFAULT_YELLOW_TEAM_NAME,
+            "Unknown",
+            "不明なチーム",
+        )

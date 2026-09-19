@@ -632,6 +632,21 @@ class WorldModelWriter:
         with self._lock:
             return self._is_goal_under_review
 
+    def is_transition_imminent(self) -> bool:
+        """まもなく次の審判コマンドに移ると分かっている状態か。
+
+        ボールプレイスメント中や、STOP から次のコマンドが予告されている間は、
+        数秒以内に必ず次のイベントが来る。ここで長い解説を始めさせると、
+        始めた端から中断されることになる。
+        """
+        with self._lock:
+            placement = self._ball_placement_state
+            if placement.get("active"):
+                return True
+            if placement.get("next_command"):
+                return True
+            return self._play_situation_name.startswith("PREPARE_")
+
     def get_game_state_data(self) -> Dict[str, Any]:
         with self._lock:
             blue_on_pos = self._is_team_defending_positive_half("blue")
