@@ -44,6 +44,7 @@ def generate_initial_context(
     blue_team_name: Optional[str] = None,
     yellow_team_name: Optional[str] = None,
     tournament_context: Optional[Dict[str, Any]] = None,
+    robot_counts: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Generate initial context JSON for commentary session."""
     context = {
@@ -51,7 +52,7 @@ def generate_initial_context(
         "ssl_rules": {
             "summary": "RoboCup Small Size League の基本ルール",
             "field": ssl_rules["basic_info"]["field_size"],
-            "robots": ssl_rules["basic_info"]["robots"],
+            "robot_limits": ssl_rules["basic_info"]["robot_limits"],
             "match_duration": ssl_rules["basic_info"]["match_duration"],
             "speed_limits": {
                 "ball_speed_limit_mps": ssl_rules["basic_info"]["ball_speed_limit"],
@@ -66,6 +67,8 @@ def generate_initial_context(
             "set_plays": ssl_rules["set_plays"],
         },
     }
+
+    context["robots_on_field"] = robot_counts or {"blue": None, "yellow": None}
 
     if tournament_context:
         context["tournament_context"] = tournament_context
