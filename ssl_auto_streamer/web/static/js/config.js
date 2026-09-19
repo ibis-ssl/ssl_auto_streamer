@@ -21,6 +21,9 @@ function populateForm(cfg) {
   const analysisAgent = cfg.analysis_agent || {};
 
   setVal('cfg-silence-threshold', commentary.analyst_silence_threshold || '');
+  setVal('cfg-chain-hold-window', commentary.chain_hold_window ?? '');
+  setVal('cfg-max-chain-hold', commentary.max_chain_hold ?? '');
+  setVal('cfg-barge-in', commentary.barge_in || 'scheduler');
   setVal('cfg-update-rate', commentary.writer_update_rate || '');
 
   setVal('cfg-gemini-model', gemini.model || '');
@@ -43,6 +46,9 @@ async function applyConfig() {
     ssl: {},
     commentary: {
       analyst_silence_threshold: parseFloat(getVal('cfg-silence-threshold')) || undefined,
+      chain_hold_window: parseFloat(getVal('cfg-chain-hold-window')) || undefined,
+      max_chain_hold: parseFloat(getVal('cfg-max-chain-hold')) || undefined,
+      barge_in: getVal('cfg-barge-in') || undefined,
       writer_update_rate: parseFloat(getVal('cfg-update-rate')) || undefined,
     },
     gemini: {

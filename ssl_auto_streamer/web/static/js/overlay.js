@@ -69,6 +69,14 @@ let wsClient = null;
 let fieldRenderer = null;
 const soundManager = new SoundManager();
 const audioOutputPlayer = new AudioOutputPlayer();
+// OBS オーバーレイだけで運用する場合、破棄量を報告するのはこちらだけになる。
+// ダッシュボードと同時に開いていても、どちらも同じ音声を再生しているので
+// サーバ側は最後に届いた値を使えばよい。
+audioOutputPlayer.setDiscardedCallback((discardedMs) => {
+  if (wsClient) {
+    wsClient.send({ type: 'audio_discarded', discarded_ms: discardedMs });
+  }
+});
 
 
 // ゴール演出有効フラグ
