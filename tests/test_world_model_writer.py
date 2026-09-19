@@ -216,3 +216,80 @@ def test_goal_inherits_shot_speed_and_calculates_distance_from_kick_location():
     # Distance from (-2.38, -1.04) to (-6.0, 0.0) is approx sqrt((-3.62)^2 + (-1.04)^2) ≈ 3.77m
     assert 3.5 <= top["shooter"]["distance_to_goal_m"] <= 4.0
 
+
+
+def _tracked_frame_with_counts(blue_count, yellow_count, hidden_yellow_ids=()):
+    frame = tracked_pb.TrackedFrame()
+    frame.frame_number = 1
+    frame.timestamp = 1.0
+
+    ball = frame.balls.add()
+    ball.pos.x = 0.0
+    ball.pos.y = 0.0
+    ball.pos.z = 0.0
+    ball.vel.x = 0.0
+    ball.vel.y = 0.0
+    ball.vel.z = 0.0
+
+    for team_value, count in ((2, blue_count), (1, yellow_count)):
+        for robot_id in range(count):
+            robot = frame.robots.add()
+            robot.robot_id.id = robot_id
+            robot.robot_id.team = team_value
+            robot.pos.x = float(robot_id)
+            robot.pos.y = 0.0 if team_value == 2 else 1.0
+            robot.orientation = 0.0
+            robot.vel.x = 0.0
+            robot.vel.y = 0.0
+            robot.vel_angular = 0.0
+            if team_value == 1 and robot_id in hidden_yellow_ids:
+                robot.visibility = 0.0
+
+    return frame
+
+
+def test_game_state_reports_actual_robot_count_not_rule_maximum():
+    writer = WorldModelWriter()
+
+    writer.update_from_tracker(_tracked_frame_with_counts(6, 4))
+
+    counts = writer.get_game_state_data()["robots_on_field"]
+    assert counts == {"blue": 6, "yellow": 4}
+
+
+def test_robot_count_is_unavailable_before_any_tracker_frame():
+    writer = WorldModelWriter()
+
+    counts = writer.get_robot_count_summary()
+
+    assert counts == {"blue": None, "yellow": None}
+
+
+def test_robot_count_survives_momentary_tracking_loss():
+    writer = WorldModelWriter()
+
+    writer.update_from_tracker(_tracked_frame_with_counts(6, 4))
+    # 1台が一時的に見失われても、直近ウィンドウの最大値で台数を保つ
+    writer.update_from_tracker(_tracked_frame_with_counts(6, 4, hidden_yellow_ids=(3,)))
+
+    counts = writer.get_robot_count_summary()
+    assert counts["yellow"] == 4
+
+
+def test_all_robots_summary_exposes_robots_on_field():
+    writer = WorldModelWriter()
+
+    writer.update_from_tracker(_tracked_frame_with_counts(5, 3))
+
+    summary = writer.get_all_robots_summary_data("all")
+    assert summary["blue"]["robots_on_field"] == 5
+    assert summary["yellow"]["robots_on_field"] == 3
+
+
+def test_max_allowed_bots_is_unknown_until_reported_by_gc():
+    writer = WorldModelWriter()
+
+    cards = writer.get_team_cards_and_fouls_data()
+
+    assert cards["blue"]["max_allowed_bots"] is None
+    assert cards["yellow"]["max_allowed_bots"] is None

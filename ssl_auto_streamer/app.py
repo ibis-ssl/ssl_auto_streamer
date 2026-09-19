@@ -1292,6 +1292,7 @@ class CommentaryApp:
             if yellow_name != DEFAULT_YELLOW_TEAM_NAME
             else None,
             tournament_context=self._tournament_context,
+            robot_counts=self._writer.get_robot_count_summary(),
         )
         logger.info("Sending initial context to Gemini")
         payload = f"[SYSTEM CONTEXT]\n{context}"

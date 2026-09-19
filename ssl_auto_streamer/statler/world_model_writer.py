@@ -102,6 +102,12 @@ _REFEREE_STAGE_NAMES = {
 DEFAULT_BLUE_TEAM_NAME = "青チーム"
 DEFAULT_YELLOW_TEAM_NAME = "黄チーム"
 
+# 実台数はトラッキングの一時的な欠落で毎フレーム揺れるため、
+# この秒数ぶんの最大値を「実際に出場している台数」とみなす。
+# 実試合ログ（tests/data/real_cuts）での欠落は最長0.35秒だったので3秒あれば十分吸収でき、
+# かつレッドカードや交代で台数が減った直後の追従も速い。
+ROBOT_COUNT_WINDOW_SEC = 3.0
+
 
 class WorldModelWriter:
     """
@@ -123,6 +129,10 @@ class WorldModelWriter:
 
         self._robot_snapshots_blue: Dict[int, RobotSnapshot] = {}
         self._robot_snapshots_yellow: Dict[int, RobotSnapshot] = {}
+
+        # (timestamp, blue_count, yellow_count) - 実出場台数の推定に使う
+        # 100Hzのトラッカーで約6秒ぶん = ROBOT_COUNT_WINDOW_SEC の2倍を保持する
+        self._robot_count_history: deque[Tuple[float, int, int]] = deque(maxlen=600)
 
         self._play_situation_name: str = "UNKNOWN"
         self._blue_goalie_id: int = 0
@@ -157,7 +167,7 @@ class WorldModelWriter:
         # Card and foul tracking keyed by team color
         _zero_cards: Dict[str, Any] = {
             "yellow_cards": 0, "red_cards": 0, "foul_counter": 0,
-            "yellow_card_times": [], "max_allowed_bots": 11,
+            "yellow_card_times": [], "max_allowed_bots": None,
         }
         self._team_cards: Dict[str, Dict[str, Any]] = {
             "blue": dict(_zero_cards),
@@ -229,6 +239,7 @@ class WorldModelWriter:
             self._highlights.clear()
             self._robot_snapshots_blue.clear()
             self._robot_snapshots_yellow.clear()
+            self._robot_count_history.clear()
             self._current_ball_pos = (0.0, 0.0, 0.0)
             self._current_ball_vel = (0.0, 0.0, 0.0)
             self._ball_trajectory.clear()
@@ -258,7 +269,7 @@ class WorldModelWriter:
                 "red_cards": 0,
                 "foul_counter": 0,
                 "yellow_card_times": [],
-                "max_allowed_bots": 11,
+                "max_allowed_bots": None,
             }
             self._team_cards = {
                 "blue": dict(_zero_cards),
@@ -401,6 +412,14 @@ class WorldModelWriter:
                     self._robot_snapshots_blue[robot_id] = snapshot
                 else:
                     self._robot_snapshots_yellow[robot_id] = snapshot
+
+            self._robot_count_history.append(
+                (
+                    current_time,
+                    sum(1 for r in self._robot_snapshots_blue.values() if r.is_available),
+                    sum(1 for r in self._robot_snapshots_yellow.values() if r.is_available),
+                )
+            )
 
             # Update possession time tracking
             new_possession = self._determine_possession()
@@ -651,6 +670,7 @@ class WorldModelWriter:
                         "desc": "自陣: マイナス側（左） / 攻撃方向: プラス側（右）" if blue_on_pos else "自陣: プラス側（右） / 攻撃方向: マイナス側（左）",
                     },
                 },
+                "robots_on_field": self._build_robot_count_summary(),
                 "elapsed_minutes": round(self._context.elapsed_seconds / 60.0, 1),
                 "play_situation": self._play_situation_name,
                 "play_situation_detail": self._get_play_situation_detail(),
@@ -744,6 +764,11 @@ class WorldModelWriter:
                 result["yellow"] = self._build_team_summary("yellow")
             result["ball_possession"] = self._ball_possession_team
             return result
+
+    def get_robot_count_summary(self) -> Dict[str, Optional[int]]:
+        """Return the number of robots each team actually has on the field."""
+        with self._lock:
+            return self._build_robot_count_summary()
 
     def get_team_cards_and_fouls_data(self) -> Dict[str, Any]:
         with self._lock:
@@ -882,7 +907,8 @@ class WorldModelWriter:
         cards["yellow_cards"] = team_proto.yellow_cards
         cards["red_cards"] = team_proto.red_cards
         cards["foul_counter"] = team_proto.foul_counter
-        cards["max_allowed_bots"] = team_proto.max_allowed_bots
+        if self._has_proto_field(team_proto, "max_allowed_bots"):
+            cards["max_allowed_bots"] = team_proto.max_allowed_bots
         new_times = [int(t) for t in team_proto.yellow_card_times]
         if len(new_times) != len(cards["yellow_card_times"]):
             cards["yellow_card_times"] = new_times
@@ -1149,9 +1175,24 @@ class WorldModelWriter:
             robots_info.append({"id": robot.robot_id, "role": role, "position_zone": zone})
 
         return {
-            "active_count": len(active_robots),
+            "robots_on_field": self._build_robot_count_summary()[team],
             "goalkeeper_id": goalie_id,
             "robots": robots_info,
+        }
+
+    def _build_robot_count_summary(
+        self, window_sec: float = ROBOT_COUNT_WINDOW_SEC
+    ) -> Dict[str, Optional[int]]:
+        """Count the robots each team actually fields. None until tracking arrives."""
+        cutoff = time.time() - window_sec
+        recent = [s for s in self._robot_count_history if s[0] >= cutoff]
+
+        if not recent:
+            return {"blue": None, "yellow": None}
+
+        return {
+            "blue": max(s[1] for s in recent),
+            "yellow": max(s[2] for s in recent),
         }
 
     def _get_position_zone(self, x: float, team: str = "blue") -> str:

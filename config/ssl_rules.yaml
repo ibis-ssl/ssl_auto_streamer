@@ -8,7 +8,7 @@ basic_info:
       length: 9.0
       width: 6.0
       unit: "m"
-  robots:
+  robot_limits:
     max_per_team: 11
     max_on_field_divA: 11
     max_on_field_divB: 6
