@@ -334,8 +334,51 @@ class GeminiLiveApiClient:
             logger.error(f"Failed to send image: {e}")
             self._connected = False
 
+    async def _send_client_content(self, text: str, turn_complete: bool) -> None:
+        """Send text over the client_content channel.
+
+        client_content appends to the conversation without the interrupt semantics
+        of realtime_input. With turn_complete=False the model accumulates context
+        and does NOT start generating; with True it is asked to respond.
+        """
+        if not self._connected or not self._ws:
+            logger.warning("Not connected to Gemini API")
+            return
+
+        message = {
+            "client_content": {
+                "turns": [{"role": "user", "parts": [{"text": text}]}],
+                "turn_complete": turn_complete,
+            }
+        }
+
+        try:
+            await self._ws.send(json.dumps(message))
+            logger.debug(
+                f"[client_content turn_complete={turn_complete}] {text[:50]}..."
+            )
+        except Exception as e:
+            logger.error(f"Failed to send client_content: {e}")
+            self._connected = False
+
+    async def send_context(self, text: str) -> None:
+        """Append context without asking the model to speak (turn_complete=False)."""
+        await self._send_client_content(text, turn_complete=False)
+
+    async def send_turn(self, text: str) -> None:
+        """Append text and ask the model to respond (turn_complete=True)."""
+        await self._send_client_content(text, turn_complete=True)
+
     async def send_text(self, text: str) -> None:
-        """Send text input to generate audio commentary."""
+        """Send text input to generate audio commentary.
+
+        Kept as the name used throughout the app. Routes through client_content
+        so it does not carry realtime_input's implicit barge-in.
+        """
+        await self.send_turn(text)
+
+    async def send_text_realtime(self, text: str) -> None:
+        """Send text over realtime_input, which interrupts any in-flight turn."""
         if not self._connected or not self._ws:
             logger.warning("Not connected to Gemini API")
             return
@@ -348,7 +391,7 @@ class GeminiLiveApiClient:
 
         try:
             await self._ws.send(json.dumps(message))
-            logger.debug(f"Sent text: {text[:50]}...")
+            logger.debug(f"Sent text (realtime): {text[:50]}...")
         except Exception as e:
             logger.error(f"Failed to send text: {e}")
             self._connected = False
