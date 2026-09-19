@@ -8,6 +8,13 @@ let wsClient = null;
 let lastState = null;
 const soundManager = new SoundManager();
 const audioOutputPlayer = new AudioOutputPlayer();
+// バージインで捨てた音声の長さをサーバへ返す。クライアント再生モードでは
+// サーバ側に破棄量が無く、これが無いと中断の実害を計測できない。
+audioOutputPlayer.setDiscardedCallback((discardedMs) => {
+  if (wsClient) {
+    wsClient.send({ type: 'audio_discarded', discarded_ms: discardedMs });
+  }
+});
 let streamingActive = false;
 let replayActive = false;
 let clientAudioAvailable = false;

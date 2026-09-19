@@ -389,6 +389,25 @@
             <span class="form-helper">この秒数以上音声がない場合に次の発話を促します</span>
           </div>
           <div class="form-group">
+            <label class="form-label" for="cfg-chain-hold-window">連鎖待ち時間 (秒)</label>
+            <input type="number" id="cfg-chain-hold-window" step="0.5" placeholder="2.0" class="m3-input">
+            <span class="form-helper">ファール→ストップ→配置のような定型の流れを1本にまとめるため、次の展開をこの秒数だけ待ちます</span>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="cfg-max-chain-hold">連鎖待ちの上限 (秒)</label>
+            <input type="number" id="cfg-max-chain-hold" step="0.5" placeholder="4.0" class="m3-input">
+            <span class="form-helper">流れが続いても、この秒数を超えたら区切って実況します</span>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="cfg-barge-in">割り込み制御</label>
+            <select id="cfg-barge-in" class="m3-input">
+              <option value="scheduler">scheduler（推奨: 発話が終わるまで待ち、得点のみ割り込む）</option>
+              <option value="auto">auto（旧方式: Gemini任せ・中断が多い）</option>
+              <option value="rule_based">rule_based（旧方式: 優先度閾値）</option>
+            </select>
+            <span class="form-helper">実況を途切れさせないための制御方式</span>
+          </div>
+          <div class="form-group">
             <label class="form-label" for="cfg-update-rate">状況更新レート (Hz)</label>
             <input type="number" id="cfg-update-rate" step="0.5" placeholder="1.0" class="m3-input">
             <span class="form-helper">AIモデルへの状態情報送信頻度</span>
