@@ -31,6 +31,9 @@ from analyze_ai_session import find_latest_session_log  # noqa: E402
 
 # 実況の連鎖を構成する遷移。speech_scheduler.SETPLAY_CHAIN と揃えること。
 from ssl_auto_streamer.commentary.speech_scheduler import SETPLAY_CHAIN  # noqa: E402
+from ssl_auto_streamer.logger.ai_logger import (  # noqa: E402
+    INTENTIONAL_INTERRUPT_REASONS,
+)
 
 MIN_REAL_SESSION_BYTES = 20_000
 
@@ -87,11 +90,18 @@ def analyze(path: Path) -> Dict[str, Any]:
     prompts = [r for r in records if r.get("event") == "prompt_sent"]
     dropped = [r for r in records if r.get("event") == "dropped"]
     merged = [r for r in records if r.get("event") == "chain_merged"]
+    catchups = [r for r in records if r.get("event") == "catchup"]
 
     interrupted = [t for t in turns.values() if str(t.get("status", "")).startswith("interrupted")]
 
+    def is_intentional(t: Dict[str, Any]) -> bool:
+        """滞留の解消など、こちらから意図して切った中断か。"""
+        return t.get("interrupted_reason") in INTENTIONAL_INTERRUPT_REASONS
+
     # harmful フィールドは新しいログにしか無いので、無ければその場で判定する
     def harmful_of(t: Dict[str, Any]) -> bool:
+        if is_intentional(t):
+            return False
         if "harmful" in t:
             return bool(t["harmful"])
         played = t.get("audio_played_duration_ms") or 0
@@ -101,6 +111,7 @@ def analyze(path: Path) -> Dict[str, Any]:
         return bool(text) and not text.endswith(("。", "！", "？", "!", "?", "」", "…"))
 
     harmful = [t for t in interrupted if harmful_of(t)]
+    intentional = [t for t in interrupted if is_intentional(t)]
 
     # 誰が誰を中断したか: 中断レコードの直前に出ている別 turn の prompt_sent が犯人
     pairs: Counter = Counter()
@@ -138,6 +149,10 @@ def analyze(path: Path) -> Dict[str, Any]:
         "interrupted": len(interrupted),
         "harmful": len(harmful),
         "chain_internal": chain_internal,
+        "intentional": len(intentional),
+        "catchups": len(catchups),
+        "catchup_waited_sec": sum(c.get("waited_sec", 0.0) for c in catchups),
+        "catchup_skipped": sum(max(0, c.get("step_count", 0) - 1) for c in catchups),
         "dropped": len(dropped),
         "merged": len(merged),
         "merged_steps": sum(m.get("step_count", 0) for m in merged),
@@ -167,7 +182,8 @@ def print_report(results: List[Dict[str, Any]]) -> None:
             f"{r['harmful']:>6}{r['chain_internal']:>7}{rate:>7.1f}%"
         )
         for k in ("turns", "interrupted", "harmful", "chain_internal", "prompts",
-                  "dropped", "merged", "merged_steps"):
+                  "dropped", "merged", "merged_steps", "intentional", "catchups",
+                  "catchup_waited_sec", "catchup_skipped"):
             total[k] += r[k]
         total["span_min"] += r["span_min"]
         all_pairs.update(r["pairs"])
@@ -179,11 +195,15 @@ def print_report(results: List[Dict[str, Any]]) -> None:
         f"{total['harmful']:>6}{total['chain_internal']:>7}{rate:>7.1f}%"
     )
 
+    accidental = total["interrupted"] - total["intentional"]
+    accidental_rate = (100.0 * accidental / total["turns"]) if total["turns"] else 0.0
+
     print()
     print("【受け入れ条件に対応する指標】")
     print(f"  有害中断（断片で切断）        : {total['harmful']} 件   ← 目標 0 近傍")
     print(f"  連鎖内の reflex→reflex 中断   : {total['chain_internal']} 件   ← 目標 0")
-    print(f"  turn 単位の中断率             : {rate:.1f}%   ← 目標 < 10%")
+    print(f"  意図しない中断率              : {accidental_rate:.1f}%   ← 目標 < 10%"
+          f"（全中断 {rate:.1f}% のうち意図した立て直し {total['intentional']} 件を除く）")
     if total["span_min"]:
         print(f"  中断頻度                      : {total['interrupted'] / total['span_min']:.2f} 回/分")
     if total["turns"]:
@@ -191,6 +211,14 @@ def print_report(results: List[Dict[str, Any]]) -> None:
     print(f"  合流した連鎖                  : {total['merged']} 件 "
           f"({total['merged_steps']} ステップを吸収)")
     print(f"  鮮度切れ破棄                  : {total['dropped']} 件   ← 増えすぎなら実況が遅延している")
+    avg_wait = (
+        total["catchup_waited_sec"] / total["catchups"] if total["catchups"] else 0.0
+    )
+    print(f"  滞留による立て直し            : {total['catchups']} 件 "
+          f"(平均 {avg_wait:.1f} 秒待たせてから中断・{total['catchup_skipped']} ステップを省略)")
+    if total["span_min"] and total["catchups"]:
+        print(f"    立て直し頻度                : {total['catchups'] / total['span_min']:.2f} 回/分"
+              "   ← 多すぎるなら backlog_delay / backlog_events を上げる")
 
     if all_pairs:
         print()
