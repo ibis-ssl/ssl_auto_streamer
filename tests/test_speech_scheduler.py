@@ -14,6 +14,11 @@ import json
 
 from ssl_auto_streamer.commentary.speech_scheduler import (
     BARGE_IN_PRIORITY,
+    _CATCHUP_INSTRUCTION,
+    DEFAULT_BACKLOG_DELAY,
+    DEFAULT_BACKLOG_EVENTS,
+    DEFAULT_CATCHUP_COOLDOWN,
+    MAX_QUEUED_CHAINS,
     SETPLAY_CHAIN,
     SpeechRequest,
     SpeechScheduler,
@@ -28,21 +33,32 @@ class Harness:
         self.turns = []
         self.dropped = []
         self.merges = []
+        self.catchups = []
         self.cleared = 0
+        self.clear_reasons = []
         self.speaking = False
+        # 音声が鳴り始めているか。断ち切る価値の有無を表す。
+        self.interruptible = True
 
     def build(self, **kwargs) -> SpeechScheduler:
         params = dict(
             send_context=self._send_context,
             send_turn=self._send_turn,
             is_speaking=lambda: self.speaking,
+            can_interrupt=lambda: self.interruptible,
             clear_audio=self._clear_audio,
             on_dropped=lambda et, age, reason: self.dropped.append((et, reason)),
             on_chain_merged=lambda steps, hold: self.merges.append(steps),
+            on_catchup=lambda steps, waited: self.catchups.append((steps, waited)),
             hold_window=0.2,
             max_chain_hold=0.6,
             transient_ttl=0.3,
             tick_interval=0.02,
+            # 滞留の閾値は本番値のまま。ここを縮めると、他のテストが
+            # 「待っているだけ」の状態を立て直しと誤判定してしまう。
+            backlog_delay=DEFAULT_BACKLOG_DELAY,
+            backlog_events=DEFAULT_BACKLOG_EVENTS,
+            catchup_cooldown=DEFAULT_CATCHUP_COOLDOWN,
         )
         params.update(kwargs)
         return SpeechScheduler(**params)
@@ -53,8 +69,23 @@ class Harness:
     async def _send_turn(self, payload: str, priority: int) -> None:
         self.turns.append((json.loads(payload), priority))
 
-    def _clear_audio(self) -> None:
+    def resume_speaking_after_each_turn(self, scheduler: SpeechScheduler) -> None:
+        """1本送るたびに発話中へ戻す。
+
+        本番では送出＝発話開始なので、放っておくと1回の tick 待ちで積み残しが
+        まとめて吐き出されてしまい、「1本だけ喋れた」状況を作れない。
+        """
+        original = scheduler._send_turn
+
+        async def send_and_speak(payload: str, priority: int) -> None:
+            await original(payload, priority)
+            self.speaking = True
+
+        scheduler._send_turn = send_and_speak
+
+    def _clear_audio(self, reason: str) -> None:
         self.cleared += 1
+        self.clear_reasons.append(reason)
 
     @property
     def turn_kinds(self):
@@ -280,6 +311,233 @@ async def test_max_chain_hold_caps_waiting():
     assert len(h.turns) >= 2, "上限で区切られ、複数ターンに分かれるはず"
 
 
+@run
+async def test_backlog_interrupts_and_restarts_from_latest():
+    """待たせすぎたら発話を断ち切り、溜まった分ではなく最新の状況から実況する。"""
+    h = Harness()
+    s = h.build(backlog_delay=0.3, backlog_events=3)
+    s.start()
+    h.speaking = True
+
+    for et in ("STOP", "BALL_PLACEMENT", "FREE_KICK"):
+        await s.submit(make(et, priority=2))
+    await settle(0.5)
+    await s.stop()
+
+    assert len(h.turns) == 1, f"立て直しは1本だけ送る: {h.turn_kinds}"
+    payload, _ = h.turns[0]
+    assert payload.get("catchup") is True
+    assert payload["event"]["type"] == "FREE_KICK", "最新の状況から喋り直すこと"
+    assert payload["skipped"] == ["STOP", "BALL_PLACEMENT"], (
+        "飛ばした事象をモデルに伝えること"
+    )
+    assert payload["instruction"] == _CATCHUP_INSTRUCTION, (
+        "遅れているときは、元の指示（自律解説など）より立て直しを優先すること"
+    )
+    assert h.clear_reasons == ["catchup_backlog"], "破棄の理由を区別できること"
+    assert ("STOP", "superseded_by_catchup") in h.dropped
+    assert ("BALL_PLACEMENT", "superseded_by_catchup") in h.dropped
+    assert len(h.catchups) == 1
+    steps, waited = h.catchups[0]
+    assert steps == ["STOP", "BALL_PLACEMENT", "FREE_KICK"]
+    assert waited >= 0.3
+
+
+@run
+async def test_backlog_does_not_interrupt_on_age_alone():
+    """1〜2件が遅れているだけなら、発話を切らずに待つ。"""
+    h = Harness()
+    s = h.build(backlog_delay=0.2, backlog_events=3)
+    s.start()
+    h.speaking = True
+
+    await s.submit(make("STOP", priority=2))
+    await s.submit(make("BALL_PLACEMENT", priority=2))
+    await settle(0.6)
+    await s.stop()
+
+    assert h.turns == [], "件数が閾値未満なら中断しない"
+    assert h.cleared == 0
+
+
+@run
+async def test_backlog_does_not_interrupt_on_count_alone():
+    """件数が増えても、まだ遅れていないなら発話を切らない。"""
+    h = Harness()
+    s = h.build(backlog_delay=5.0, backlog_events=2)
+    s.start()
+    h.speaking = True
+
+    for et in ("STOP", "BALL_PLACEMENT", "FREE_KICK"):
+        await s.submit(make(et, priority=2))
+    await settle(0.5)
+    await s.stop()
+
+    assert h.turns == [], "待ち時間が閾値未満なら中断しない"
+    assert h.cleared == 0
+
+
+@run
+async def test_catchup_waits_until_audio_actually_started():
+    """まだ音が出ていないターンは切らない。切っても空回りするだけ。"""
+    h = Harness()
+    s = h.build(backlog_delay=0.2, backlog_events=3)
+    s.start()
+    h.speaking = True
+    h.interruptible = False
+
+    for et in ("STOP", "BALL_PLACEMENT", "FREE_KICK"):
+        await s.submit(make(et, priority=2))
+    await settle(0.5)
+
+    assert h.turns == [], "応答待ちの間に中断してはいけない"
+
+    # 音声が返ってきた＝切る価値が生まれた
+    h.interruptible = True
+    await settle(0.2)
+    await s.stop()
+
+    assert len(h.turns) == 1, "鳴り始めてから立て直す"
+    assert h.turns[0][0].get("catchup") is True
+
+
+@run
+async def test_catchup_cooldown_prevents_back_to_back_interrupts():
+    """立て直しの直後にまた切ると、立て直した実況まで自分で潰す。"""
+    h = Harness()
+    s = h.build(backlog_delay=0.2, backlog_events=2, catchup_cooldown=5.0)
+    s.start()
+    h.speaking = True
+
+    await s.submit(make("STOP", priority=2))
+    await s.submit(make("BALL_PLACEMENT", priority=2))
+    await settle(0.4)
+    assert len(h.turns) == 1, "1回目は立て直す"
+
+    await s.submit(make("FOUL", priority=2))
+    await s.submit(make("FREE_KICK", priority=2))
+    await settle(0.5)
+    await s.stop()
+
+    assert len(h.turns) == 1, f"冷却中は立て直さない: {h.turn_kinds}"
+
+
+@run
+async def test_stale_transients_alone_do_not_trigger_catchup():
+    """どうせ捨てる一過性イベントの山を理由に、鳴っている実況を切らない。"""
+    h = Harness()
+    s = h.build(backlog_delay=0.2, backlog_events=2, transient_ttl=0.2)
+    s.start()
+    h.speaking = True
+
+    await s.submit(make("PASS", priority=1))
+    await s.submit(make("SHOT", priority=1))
+    await s.submit(make("PASS", priority=1))
+    await settle(0.6)  # TTL 超過 = 発話されずに捨てられる予定の面々
+    await s.stop()
+
+    assert h.turns == [], "鮮度切れ予定のイベントで中断してはいけない"
+    assert h.cleared == 0
+
+
+@run
+async def test_overflow_age_survives_a_partial_flush():
+    """溢れの記憶は、積み残しを1本吐いたくらいでは消えないこと。
+
+    途中で1本喋れても、捨てた要求の分だけ実況は遅れたままなので、
+    立て直しの判断材料としては残っている必要がある。
+    """
+    h = Harness()
+    s = h.build(
+        backlog_delay=0.5, backlog_events=2, hold_window=5.0, max_chain_hold=5.0
+    )
+    h.resume_speaking_after_each_turn(s)
+    s.start()
+    h.speaking = True
+
+    # 溢れさせる（＝古い要求を捨てた事実を作る）
+    for et in ("PASS", "STOP", "PASS", "STOP", "PASS", "STOP", "PASS", "STOP"):
+        await s.submit(make(et, priority=2))
+        await asyncio.sleep(0.05)
+    assert any(r == "queue_overflow" for _, r in h.dropped), "前提: 溢れていること"
+
+    # 積み残しを1本だけ吐かせる。送出で発話中に戻るので、queue は空にならない。
+    h.speaking = False
+    await asyncio.sleep(0.1)
+    assert len(h.turns) == 1, f"前提: 1本だけ喋れていること: {h.turn_kinds}"
+    assert s.has_pending(), "前提: 積み残しがまだ残っていること"
+
+    before = len(h.turns)
+    await s.submit(make("FREE_KICK", priority=2))
+    await settle(0.4)
+    await s.stop()
+
+    assert h.catchups, "溢れの分だけ遅れている事実が消えている"
+    assert len(h.turns) == before + 1
+
+
+@run
+async def test_drained_backlog_forgets_overflow_age():
+    """積み残しを吐き切ったら、溢れの記憶も畳むこと。
+
+    畳まないと、その後の新しいイベント数件だけで「何十秒も待たせている」と
+    誤判定し、鳴り始めたばかりの実況を切ってしまう。
+    """
+    h = Harness()
+    s = h.build(
+        backlog_delay=0.5, backlog_events=2, hold_window=0.05, max_chain_hold=0.1
+    )
+    s.start()
+    h.speaking = True
+
+    for et in ("PASS", "STOP", "PASS", "STOP", "PASS", "STOP", "PASS", "STOP"):
+        await s.submit(make(et, priority=2))
+        await asyncio.sleep(0.05)
+    assert any(r == "queue_overflow" for _, r in h.dropped), "前提: 溢れていること"
+
+    # 積み残しを全部吐かせる
+    h.speaking = False
+    await settle(0.6)
+    assert not s.has_pending(), "前提: 積み残しが空になっていること"
+
+    # 喋り始めた直後に新しいイベントが2件来ただけ。まだ遅れてはいない。
+    h.speaking = True
+    await s.submit(make("FOUL", priority=2))
+    await s.submit(make("FREE_KICK", priority=2))
+    await settle(0.4)
+    await s.stop()
+
+    assert h.catchups == [], "溢れの記憶が残り続け、新しい実況を切っている"
+
+
+@run
+async def test_catchup_fires_even_when_backlog_overflows():
+    """溢れて古い要求を捨てても、「遅れている」事実は消えないこと。
+
+    捨てた分の待ち時間を忘れると、溢れ続けている間ずっと新しい要求しか
+    見えなくなり、立て直しが永久に発動しない。
+    """
+    h = Harness()
+    s = h.build(backlog_delay=0.5, backlog_events=2, hold_window=5.0, max_chain_hold=5.0)
+    s.start()
+    h.speaking = True
+
+    # 連鎖に属さない話題を交互に投げ、queue を溢れさせる
+    topics = ["PASS", "STOP", "PASS", "STOP", "PASS", "STOP", "PASS", "STOP"]
+    for et in topics:
+        await s.submit(make(et, priority=2))
+        await asyncio.sleep(0.1)
+
+    assert ("STOP", "queue_overflow") in h.dropped or (
+        "PASS", "queue_overflow"
+    ) in h.dropped, f"前提: 溢れが起きていること (MAX={MAX_QUEUED_CHAINS})"
+
+    await settle(0.3)
+    await s.stop()
+
+    assert h.catchups, "溢れていても、遅れていれば立て直すこと"
+
+
 def test_chain_successor_is_exempt_from_event_cooldown():
     """連鎖の後続イベントは種別クールダウンで落とさないこと。
 
@@ -338,6 +596,140 @@ def test_chain_successor_is_exempt_from_event_cooldown():
             "BALL_PLACEMENT_SUCCEEDED",
             "FREE_KICK",
         ], f"連鎖の途中がクールダウンで欠けている: {sent[0]}"
+
+    asyncio.run(_test())
+
+
+def test_backlog_catchup_interrupts_speech_through_app():
+    """アプリ本体を通しても、滞留が溜まれば発話を断ち切って立て直すこと。
+
+    「音が出ているか」の判定と破棄理由の受け渡しは app 側にあるので、
+    スケジューラ単体のテストでは配線の誤りを捕まえられない。
+    """
+    import asyncio
+    import json
+    import time
+
+    from ssl_auto_streamer.app import CommentaryApp
+    from ssl_auto_streamer.event_detector import DetectedEvent
+
+    async def _test():
+        app = CommentaryApp({
+            "gemini": {"api_key": "dummy"},
+            "commentary": {
+                "barge_in": "scheduler",
+                # 連鎖の待ちは長く取り、立て直し以外で送出されないようにする
+                "chain_hold_window": 5.0,
+                "max_chain_hold": 5.0,
+                "backlog_delay": 0.3,
+                "backlog_events": 2,
+                "catchup_cooldown": 5.0,
+            },
+            "web": {"enabled": False},
+        })
+        app._connected = True
+        app._streaming = True
+
+        sent = []
+        interrupts = []
+
+        async def mock_send_reflex(payload, priority):
+            sent.append(json.loads(payload))
+
+        app._send_reflex = mock_send_reflex
+        app._ai_logger.log_utterance_interrupted = (
+            lambda turn_id, discarded, reason="", discarded_ms=None: interrupts.append(reason)
+        )
+        app._current_turn_id = "turn-under-test"
+
+        # 「要求済みで、音声も鳴り始めている」状態を作る
+        app._turn_requested_at = time.time()
+        app._audio_since_request = True
+        assert app._is_speaking
+        assert app._can_interrupt_speech
+
+        app._scheduler.start()
+
+        for event_type in ("STOP", "BALL_PLACEMENT"):
+            app._on_detected_event(
+                DetectedEvent(
+                    event_type=event_type,
+                    position=(0.0, 0.0),
+                    ball_speed=0.0,
+                    confidence=1.0,
+                    metadata={},
+                )
+            )
+            await asyncio.sleep(0.02)
+
+        await asyncio.sleep(0.6)
+        await app._scheduler.stop()
+
+        assert len(sent) == 1, f"立て直しが1本送られるはず: {sent}"
+        assert sent[0].get("catchup") is True
+        assert sent[0]["event"]["type"] == "BALL_PLACEMENT", "最新の状況から喋り直す"
+        assert interrupts == ["catchup_backlog"], (
+            f"中断の理由が立て直しとして記録されていない: {interrupts}"
+        )
+
+    asyncio.run(_test())
+
+
+def test_backlog_catchup_waits_for_audio_to_start_in_app():
+    """要求しただけで音が出ていない間は、アプリ側の判定で立て直しを止めること。"""
+    import asyncio
+    import json
+    import time
+
+    from ssl_auto_streamer.app import CommentaryApp
+    from ssl_auto_streamer.event_detector import DetectedEvent
+
+    async def _test():
+        app = CommentaryApp({
+            "gemini": {"api_key": "dummy"},
+            "commentary": {
+                "barge_in": "scheduler",
+                "chain_hold_window": 5.0,
+                "max_chain_hold": 5.0,
+                "backlog_delay": 0.3,
+                "backlog_events": 2,
+                "catchup_cooldown": 5.0,
+            },
+            "web": {"enabled": False},
+        })
+        app._connected = True
+        app._streaming = True
+
+        sent = []
+
+        async def mock_send_reflex(payload, priority):
+            sent.append(json.loads(payload))
+
+        app._send_reflex = mock_send_reflex
+
+        # 要求はしたが、まだ1バイトも返ってきていない
+        app._turn_requested_at = time.time()
+        app._audio_since_request = False
+        assert app._is_speaking
+        assert not app._can_interrupt_speech
+
+        app._scheduler.start()
+        for event_type in ("STOP", "BALL_PLACEMENT"):
+            app._on_detected_event(
+                DetectedEvent(
+                    event_type=event_type,
+                    position=(0.0, 0.0),
+                    ball_speed=0.0,
+                    confidence=1.0,
+                    metadata={},
+                )
+            )
+            await asyncio.sleep(0.02)
+
+        await asyncio.sleep(0.6)
+        await app._scheduler.stop()
+
+        assert sent == [], f"何も喋っていないターンを潰してはいけない: {sent}"
 
     asyncio.run(_test())
 

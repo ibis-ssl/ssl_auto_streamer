@@ -25,6 +25,16 @@ client_content(turn_complete=False) は生成を起こさず、中断も発生�
 
 結果として、ひと続きのセットプレーは「1本のまとまった実況」になる。
 得点など本当に割り込むべき事象（BARGE_IN_PRIORITY 以上）だけが、この規律を破る。
+
+## 待つことの代償と、その打ち切り
+
+「喋り終わるまで待つ」は、待たされた分だけ実況を試合から遅らせる。発話が長引く間に
+イベントが積み上がると、ようやく喋り始めた頃には試合はもう先へ進んでいる。
+
+そこで、待ち行列が育ち、かつ先頭の要求が古くなったときだけ規律を破る。今の発話を
+断ち切り、溜まった経緯は語らずに最新の状況から実況を立て直す（_catch_up）。
+経緯そのものは発生時に context として投入済みなので、捨てるのは「読み上げる順番」
+だけであって、モデルの理解ではない。
 """
 
 import asyncio
@@ -32,7 +42,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -76,10 +86,24 @@ PRE_NARRATED_TTL = 10.0
 # 送信待ちの連鎖をこれ以上ため込まない。溜まるほど実況が実況から遅れていく。
 MAX_QUEUED_CHAINS = 3
 
+# 待たせている要求の最古がこの秒数を超え、かつ件数が DEFAULT_BACKLOG_EVENTS 以上に
+# なったら、発話を断ち切って最新の状況から立て直す。片方だけでは破らない
+# （1件だけ遅れているなら待てばよいし、新しい要求が数件あるだけなら遅れていない）。
+DEFAULT_BACKLOG_DELAY = 6.0
+DEFAULT_BACKLOG_EVENTS = 3
+
+# 立て直しの最小間隔。連発すると、立て直した実況まで自分で切ることになる。
+DEFAULT_CATCHUP_COOLDOWN = 8.0
+
 _CHAIN_INSTRUCTION = (
     "直前までに渡した一連のセットプレーの流れを、最終的な状況を主にして2〜3文でまとめて"
     "伝えてください。各段階を逐一読み上げず、「なぜ止まり、どう再開するか」が分かるように"
     "1つの流れとして話すこと。"
+)
+
+_CATCHUP_INSTRUCTION = (
+    "実況が試合の進行に遅れています。溜まっていた展開は逐一述べず、"
+    "最新の状況から実況を立て直してください。1〜2文で簡潔に。"
 )
 
 
@@ -131,25 +155,40 @@ class SpeechScheduler:
         send_context: Callable[[str], Awaitable[None]],
         send_turn: Callable[[str, int], Awaitable[None]],
         is_speaking: Callable[[], bool],
-        clear_audio: Optional[Callable[[], None]] = None,
+        can_interrupt: Optional[Callable[[], bool]] = None,
+        clear_audio: Optional[Callable[[str], None]] = None,
         on_dropped: Optional[Callable[[str, float, str], None]] = None,
         on_chain_merged: Optional[Callable[[List[str], float], None]] = None,
+        on_catchup: Optional[Callable[[List[str], float], None]] = None,
         hold_window: float = 2.0,
         max_chain_hold: float = 4.0,
         transient_ttl: float = DEFAULT_TRANSIENT_TTL,
+        backlog_delay: float = DEFAULT_BACKLOG_DELAY,
+        backlog_events: int = DEFAULT_BACKLOG_EVENTS,
+        catchup_cooldown: float = DEFAULT_CATCHUP_COOLDOWN,
         tick_interval: float = 0.1,
     ) -> None:
         self._send_context = send_context
         self._send_turn = send_turn
         self._is_speaking = is_speaking
+        # 断ち切る価値があるか（＝実際に音が出ているか）。要求しただけでまだ1バイトも
+        # 返っていないターンを切っても、何も喋っていない発話を潰して要求し直すだけ。
+        self._can_interrupt = can_interrupt or (lambda: True)
         self._clear_audio = clear_audio
         self._on_dropped = on_dropped
         self._on_chain_merged = on_chain_merged
+        self._on_catchup = on_catchup
 
         self._hold_window = hold_window
         self._max_chain_hold = max_chain_hold
         self._transient_ttl = transient_ttl
+        self._backlog_delay = backlog_delay
+        self._backlog_events = backlog_events
+        self._catchup_cooldown = catchup_cooldown
         self._tick_interval = tick_interval
+        self._last_catchup_at = 0.0
+        # 溢れて捨てた分の「待たせ始めた時刻」。滞留の深さを測るために残す。
+        self._evicted_since = 0.0
 
         self._chain: Optional[_Chain] = None
         self._queue: List[_Chain] = []
@@ -183,11 +222,20 @@ class SpeechScheduler:
         *,
         hold_window: Optional[float] = None,
         max_chain_hold: Optional[float] = None,
+        backlog_delay: Optional[float] = None,
+        backlog_events: Optional[int] = None,
+        catchup_cooldown: Optional[float] = None,
     ) -> None:
         if hold_window is not None:
             self._hold_window = hold_window
         if max_chain_hold is not None:
             self._max_chain_hold = max_chain_hold
+        if backlog_delay is not None:
+            self._backlog_delay = backlog_delay
+        if backlog_events is not None:
+            self._backlog_events = backlog_events
+        if catchup_cooldown is not None:
+            self._catchup_cooldown = catchup_cooldown
 
     # ------------------------------------------------------------ ライフサイクル
 
@@ -209,6 +257,7 @@ class SpeechScheduler:
         async with self._lock:
             self._chain = None
             self._queue.clear()
+            self._evicted_since = 0.0
         logger.info("SpeechScheduler stopped")
 
     # -------------------------------------------------------------------- 投入
@@ -317,11 +366,8 @@ class SpeechScheduler:
             steps.extend(queued.steps)
         self._chain = None
         self._queue.clear()
-        if self._clear_audio:
-            try:
-                self._clear_audio()
-            except Exception:
-                logger.exception("clear_audio failed during barge-in")
+        self._evicted_since = 0.0
+        self._discard_audio("barge_in_by_priority")
         logger.info(
             "Barge-in by %s (priority=%d, discarding %d queued step(s))",
             request.event_type,
@@ -331,6 +377,91 @@ class SpeechScheduler:
         for step in steps:
             self._report_dropped(step, "superseded_by_barge_in")
         await self._emit([request], request.priority, merged=False)
+
+    def _discard_audio(self, reason: str) -> None:
+        if not self._clear_audio:
+            return
+        try:
+            self._clear_audio(reason)
+        except Exception:
+            logger.exception("clear_audio failed (reason=%s)", reason)
+
+    def _pending_steps(self) -> List[SpeechRequest]:
+        """送信待ちの要求を、発生順に並べて返す。"""
+        steps = [s for chain in self._queue for s in chain.steps]
+        if self._chain:
+            steps.extend(self._chain.steps)
+        return steps
+
+    def _backlog_pressure(self) -> Optional[Tuple[float, int]]:
+        """待たせすぎているなら (最古の待ち秒数, 件数) を返す。
+
+        鮮度切れで捨てる予定の一過性イベントは数えない。数えてしまうと、
+        どうせ喋らないパスの山を理由に、鳴っている実況を切ることになる。
+        """
+        if self._catchup_cooldown > 0.0:
+            since_last = time.time() - self._last_catchup_at
+            if self._last_catchup_at > 0.0 and since_last < self._catchup_cooldown:
+                return None
+
+        now = time.time()
+        live = [
+            s
+            for s in self._pending_steps()
+            if not (s.is_transient and now - s.created_at > self._transient_ttl)
+        ]
+        if len(live) < self._backlog_events:
+            return None
+        oldest = min(s.created_at for s in live)
+        if self._evicted_since:
+            # 溢れて捨てた分も「待たせている」ことに変わりはない。
+            oldest = min(oldest, self._evicted_since)
+        waited = now - oldest
+        if waited < self._backlog_delay:
+            return None
+        return waited, len(live)
+
+    async def _catch_up(self, waited: float, pending: int) -> None:
+        """待たせすぎた。今の発話を断ち切って、最新の状況から実況をやり直す。
+
+        溜まった分をそのまま順に喋らせても、試合はもう先へ進んでいる。経緯は
+        context として投入済みなので、モデルは事情を分かった上で最新を語れる。
+        呼び出し側がロックを持つこと。
+        """
+        steps = self._pending_steps()
+        if not steps:
+            return
+        latest = max(steps, key=lambda s: s.created_at)
+
+        self._chain = None
+        self._queue.clear()
+        self._evicted_since = 0.0
+        self._last_catchup_at = time.time()
+        self._discard_audio("catchup_backlog")
+
+        skipped = [s.event_type for s in steps if s is not latest]
+        for step in steps:
+            if step is latest:
+                continue
+            self._report_dropped(step, "superseded_by_catchup")
+
+        logger.info(
+            "Catching up: oldest request waited %.1fs with %d pending step(s); "
+            "restarting from %s (skipping %s)",
+            waited,
+            pending,
+            latest.event_type,
+            " -> ".join(skipped) or "nothing",
+        )
+        if self._on_catchup:
+            try:
+                self._on_catchup([s.event_type for s in steps], waited)
+            except Exception:
+                logger.exception("catchup callback failed")
+
+        await self._emit(
+            [latest], latest.priority, merged=False, catchup=True, skipped=skipped
+        )
 
     def _close_chain(self) -> None:
         """開いている連鎖を閉じて送信待ちの列に移す。呼び出し側がロックを持つこと。"""
@@ -342,6 +473,11 @@ class SpeechScheduler:
         # 列が伸びすぎたら、遅れて喋っても意味のない古い一過性の塊から捨てる。
         while len(self._queue) > MAX_QUEUED_CHAINS:
             dropped = self._queue.pop(0)
+            # 捨てた要求の待ち時間は指標としては残す。ここで忘れると、溢れ続けている間
+            # ずっと「新しい要求しか無い」ように見えて、立て直しが永久に発動しない。
+            oldest_dropped = min(s.created_at for s in dropped.steps)
+            if not self._evicted_since or oldest_dropped < self._evicted_since:
+                self._evicted_since = oldest_dropped
             for step in dropped.steps:
                 self._report_dropped(step, "queue_overflow")
             logger.info(
@@ -362,6 +498,9 @@ class SpeechScheduler:
         if not self._queue:
             return
         chain = self._queue.pop(0)
+        if not self._queue:
+            # 積み残しが無くなった。以降の滞留はこの先のイベントから数え直す。
+            self._evicted_since = 0.0
 
         now = time.time()
         fresh: List[SpeechRequest] = []
@@ -399,7 +538,12 @@ class SpeechScheduler:
         await self._emit(fresh, chain.max_priority, merged=merged)
 
     async def _emit(
-        self, steps: Sequence[SpeechRequest], priority: int, merged: bool
+        self,
+        steps: Sequence[SpeechRequest],
+        priority: int,
+        merged: bool,
+        catchup: bool = False,
+        skipped: Optional[List[str]] = None,
     ) -> None:
         final = steps[-1]
         self._remember_pre_narration(final)
@@ -413,6 +557,15 @@ class SpeechScheduler:
             }
         else:
             payload = dict(final.payload)
+
+        if catchup:
+            payload["catchup"] = True
+            # 飛ばした事象は種別だけ添える。詳細は発生時に context で渡してあるので、
+            # モデルは「触れずに進む」判断も「一言でまとめる」判断もできる。
+            payload["skipped"] = list(skipped or [])
+            # 立て直しの指示は、元の指示（自律解説など）より優先する。
+            # 遅れているときに長い解説を始めさせては本末転倒。
+            payload["instruction"] = _CATCHUP_INSTRUCTION
 
         if final.next_command:
             payload["next_command"] = final.next_command
@@ -447,6 +600,17 @@ class SpeechScheduler:
             return
         # 再生が続いている間は、後続を吸収しながら待つ。ここが中断を消す肝。
         if self._is_speaking():
+            # ただし待たせすぎたら、待つのをやめて最新から立て直す。
+            if self._backlog_pressure() is None or not self._can_interrupt():
+                return
+            async with self._lock:
+                pressure = self._backlog_pressure()
+                if pressure is None:
+                    return
+                if not self._is_speaking() or not self._can_interrupt():
+                    # ロック待ちの間に喋り終わっていた。通常の送出に任せる。
+                    return
+                await self._catch_up(*pressure)
             return
         async with self._lock:
             if self._is_speaking():

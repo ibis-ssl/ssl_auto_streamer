@@ -8,6 +8,9 @@
 
 from ssl_auto_streamer.commentary.speech_scheduler import (
     BARGE_IN_PRIORITY,
+    DEFAULT_BACKLOG_DELAY,
+    DEFAULT_BACKLOG_EVENTS,
+    DEFAULT_CATCHUP_COOLDOWN,
     SETPLAY_CHAIN,
     STATE_EVENTS,
     TRANSIENT_EVENTS,
@@ -17,6 +20,9 @@ from ssl_auto_streamer.commentary.speech_scheduler import (
 
 __all__ = [
     "BARGE_IN_PRIORITY",
+    "DEFAULT_BACKLOG_DELAY",
+    "DEFAULT_BACKLOG_EVENTS",
+    "DEFAULT_CATCHUP_COOLDOWN",
     "SETPLAY_CHAIN",
     "STATE_EVENTS",
     "TRANSIENT_EVENTS",
