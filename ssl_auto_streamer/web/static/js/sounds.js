@@ -1,12 +1,63 @@
 /**
  * sounds.js — Web Audio API によるブラウザ効果音マネージャ
  * 外部音声ファイル不要。合成音のみ使用。
+ *
+ * 効果音は「何か起きた」と気づかせるためのもので、実況の邪魔をしてはいけない。
+ * そのため2つの方針を置く:
+ *
+ * 1. 耳につく波形（sawtooth / square の高次倍音）を使わず、ピークを低く揃える。
+ * 2. 同じ系統の音を続けて鳴らさない。サーバは検知したイベントをクールダウンなしで
+ *    push してくるので（app.py の _on_detected_event は push_event を種別クールダウンの
+ *    手前で呼ぶ）、COLLISION の連続やセットプレー連鎖で効果音だけが連打される。
  */
+
+/**
+ * 系統ごとのピーク音量。実況（TTS）の下に敷く小さな合図であって、
+ * 単体で気持ちよく鳴る大きさにはしない。上げるとすぐ耳につくので、
+ * 触るときは 0.01 刻みで。音量調整はここだけ見ればよい。
+ */
+const SFX_PEAK = {
+  goal: 0.07,
+  shot: 0.025,
+  foul: 0.02,
+  whistle: 0.05,
+  beep: 0.02,
+};
+
+/** 同じ系統をこの間隔より詰めて鳴らさない（ミリ秒）。 */
+const SFX_MIN_INTERVAL_MS = 5000;
+
+/**
+ * イベント種別 → 鳴らす音。
+ * family がクールダウンの単位なので、セットプレー連鎖のビープは1つにまとまる。
+ */
+const SFX_FOR_EVENT = {
+  GOAL:                     { family: 'goal' },
+  SHOT:                     { family: 'shot' },
+  FAST_SHOT:                { family: 'shot' },
+  FOUL:                     { family: 'foul' },
+  COLLISION:                { family: 'foul' },
+  INVALID_GOAL:             { family: 'foul' },
+  BALL_PLACEMENT_FAILED:    { family: 'foul' },
+  PENALTY_KICK_FAILED:      { family: 'foul' },
+  EMERGENCY_STOP:           { family: 'foul' },
+  HALF_TIME:                { family: 'whistle', count: 1 },
+  GAME_END:                 { family: 'whistle', count: 3 },
+  INPLAY_START:             { family: 'beep', freq: 660, duration: 0.09 },
+  KICKOFF:                  { family: 'beep', freq: 560, duration: 0.07 },
+  PENALTY:                  { family: 'beep', freq: 560, duration: 0.07 },
+  FREE_KICK:                { family: 'beep', freq: 560, duration: 0.07 },
+  BALL_PLACEMENT:           { family: 'beep', freq: 560, duration: 0.07 },
+  BALL_PLACEMENT_SUCCEEDED: { family: 'beep', freq: 560, duration: 0.07 },
+  PREPARED:                 { family: 'beep', freq: 560, duration: 0.07 },
+  SAVE:                     { family: 'beep', freq: 520, duration: 0.07 },
+};
 
 class SoundManager {
   constructor() {
     this._ctx = null;
     this._enabled = true;
+    this._lastPlayedAt = {};
   }
 
   enable()   { this._enabled = true; }
@@ -20,27 +71,26 @@ class SoundManager {
   /** イベント種別に応じた音を再生 */
   playForEvent(eventType) {
     if (!this._enabled) return;
-    switch (eventType) {
-      case 'GOAL':            this._playGoal(); break;
-      case 'SHOT':
-      case 'FAST_SHOT':       this._playShot(); break;
-      case 'FOUL':            this._playFoul(); break;
-      case 'COLLISION':
-      case 'INVALID_GOAL':
-      case 'BALL_PLACEMENT_FAILED':
-      case 'PENALTY_KICK_FAILED':
-      case 'EMERGENCY_STOP':  this._playFoul(); break;
-      case 'HALF_TIME':       this._playWhistle(1); break;
-      case 'GAME_END':        this._playWhistle(3); break;
-      case 'INPLAY_START':    this._playBeep(880, 0.1); break;
-      case 'KICKOFF':
-      case 'PENALTY':
-      case 'FREE_KICK':
-      case 'BALL_PLACEMENT':
-      case 'BALL_PLACEMENT_SUCCEEDED':
-      case 'PREPARED':        this._playBeep(720, 0.08); break;
-      case 'SAVE':            this._playBeep(660, 0.08); break;
+
+    const spec = SFX_FOR_EVENT[eventType];
+    if (!spec) return;
+    if (!this._allow(spec.family)) return;
+
+    switch (spec.family) {
+      case 'goal':    this._playGoal(); break;
+      case 'shot':    this._playShot(); break;
+      case 'foul':    this._playFoul(); break;
+      case 'whistle': this._playWhistle(spec.count); break;
+      case 'beep':    this._playBeep(spec.freq, spec.duration); break;
     }
+  }
+
+  /** 直前に同じ系統を鳴らしていないか。鳴らしてよいなら時刻を更新して true。 */
+  _allow(family) {
+    const now = Date.now();
+    if (now - (this._lastPlayedAt[family] || 0) < SFX_MIN_INTERVAL_MS) return false;
+    this._lastPlayedAt[family] = now;
+    return true;
   }
 
   _ctx_ensure() {
@@ -72,35 +122,32 @@ class SoundManager {
       osc.frequency.value = freq;
       const t = ctx.currentTime + i * 0.12;
       gain.gain.setValueAtTime(0, t);
-      gain.gain.linearRampToValueAtTime(0.4, t + 0.02);
+      gain.gain.linearRampToValueAtTime(SFX_PEAK.goal, t + 0.02);
       gain.gain.exponentialRampToValueAtTime(0.001, t + 0.5);
       osc.start(t);
       osc.stop(t + 0.5);
     });
   }
 
-  /** シュート: 短い打撃音 */
+  /** シュート: 短い打撃音。square だと痛いので triangle で角を落とす。 */
   _playShot() {
-    const { ctx, osc, gain } = this._tone('square');
-    osc.frequency.setValueAtTime(300, ctx.currentTime);
+    const { ctx, osc, gain } = this._tone('triangle');
+    osc.frequency.setValueAtTime(260, ctx.currentTime);
     osc.frequency.exponentialRampToValueAtTime(80, ctx.currentTime + 0.1);
-    gain.gain.setValueAtTime(0.2, ctx.currentTime);
+    gain.gain.setValueAtTime(SFX_PEAK.shot, ctx.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.15);
     osc.start(ctx.currentTime);
     osc.stop(ctx.currentTime + 0.15);
   }
 
-  /** ファール: 短い警告ブザー */
+  /** ファール: 低めの短い合図。sawtooth の2連打はブザーそのもので耳に障る。 */
   _playFoul() {
-    for (let i = 0; i < 2; i++) {
-      const { ctx, osc, gain } = this._tone('sawtooth');
-      osc.frequency.value = 440;
-      const t = ctx.currentTime + i * 0.18;
-      gain.gain.setValueAtTime(0.15, t);
-      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
-      osc.start(t);
-      osc.stop(t + 0.14);
-    }
+    const { ctx, osc, gain } = this._tone('triangle');
+    osc.frequency.value = 330;
+    gain.gain.setValueAtTime(SFX_PEAK.foul, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.16);
+    osc.start(ctx.currentTime);
+    osc.stop(ctx.currentTime + 0.16);
   }
 
   /**
@@ -112,7 +159,7 @@ class SoundManager {
       const { ctx, osc, gain } = this._tone('sine');
       osc.frequency.value = 880;
       const t = ctx.currentTime + i * 0.55;
-      gain.gain.setValueAtTime(0.3, t);
+      gain.gain.setValueAtTime(SFX_PEAK.whistle, t);
       gain.gain.exponentialRampToValueAtTime(0.001, t + 0.5);
       osc.start(t);
       osc.stop(t + 0.5);
@@ -123,7 +170,7 @@ class SoundManager {
   _playBeep(freq, duration) {
     const { ctx, osc, gain } = this._tone('sine');
     osc.frequency.value = freq;
-    gain.gain.setValueAtTime(0.2, ctx.currentTime);
+    gain.gain.setValueAtTime(SFX_PEAK.beep, ctx.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration);
     osc.start(ctx.currentTime);
     osc.stop(ctx.currentTime + duration);
