@@ -78,150 +78,169 @@ class WorldModelReader:
         self._writer = writer
         self._current_mode = CommentaryMode.REFLEX
 
+        # 実況は途中で断ち切られる前提で書く（speech_scheduler の catch-up / barge-in）。
+        # そのため instruction は必ず「最初のひと息に何を置くか」から始める。
+        # 機体番号は原則使わない。番号そのものが話の中身になる場面（得点者など）だけ、
+        # 要点を言い切った後ろに添える。
         self._reflex_templates = {
             "GOAL": {
-                "hint": "得点です。",
-                "instruction": "得点したチーム名とロボットID、更新後のスコアを1〜2文で簡潔に伝える。スコアは必ず得点したチーム（またはリードしているチーム）を先に読んでください（例: 'アイビスが先制！1対0です'）。'0対1'のように失点側を先に読むことは禁止です。詳細な振り返りは直後の解説で行うため端的に完結させる。",
+                "hint": "ゴール。",
+                "instruction": "最初のひと息で『得点したチーム名』と『更新後のスコア』を言い切る（例:『アイビス、先制。1対0。』）。スコアは必ず得点したチーム（またはリードしているチーム）を先に読む。'0対1'のように失点側を先に読むことは禁止。得点者の番号は、言うとしてもスコアを言い切った後ろに一言だけ添える。詳細な振り返りは直後の解説で行うため端的に完結させる。",
                 "suggested_function": None,
             },
             "POSSIBLE_GOAL": {
-                "hint": "ゴール判定中（審議中）です。",
-                "instruction": "シュートがゴールに入った可能性がありますが、現在レフェリーによる判定・確認中です。最終判定が出る前に『外れた』『無得点』『ノーゴール』と断定してはいけません。『ゴールネットを揺らした模様ですが、現在判定中です』と伝えてください。",
+                "hint": "ゴール判定中。",
+                "instruction": "最初のひと息で『判定中』であることを言い切る（例:『ゴールか、判定中です。』）。シュートがゴールに入った可能性がありますが、現在レフェリーによる判定・確認中です。最終判定が出る前に『外れた』『無得点』『ノーゴール』と断定してはいけません。逆に『ゴール！』と決めつけることも禁止です。ここは単語実況にせず、断定を避けた文で伝えること。",
                 "suggested_function": "get_game_state",
             },
             "FAST_SHOT": {
-                "hint": "高速シュートです。",
-                "instruction": "シュート速度とシューターIDを1〜2文で短く伝える。制限速度秒速6.5メートルとの比較も端的に言及する。",
+                "hint": "強烈なシュート。",
+                "instruction": "最初のひと息は『チーム名＋シュート』の単語で言い切る。速度はその後ろに数値だけ添える（例:『アイビス、強烈なシュート。秒速7.2メートル。』）。制限速度秒速6.5メートルを超えている場合のみ、さらに一言触れてよい。機体番号は言わない。",
                 "suggested_function": "get_highlight_details",
             },
             "SHOT": {
-                "hint": "シュートです。",
-                "instruction": "シューターのIDと位置、シュートの方向を1〜2文で短く伝える。",
+                "hint": "シュート。",
+                "instruction": "『チーム名＋シュート』だけを単語で言い切る（例:『アイビス、シュート。』）。位置に触れるのは、ゴール前など意味があるときだけ後ろに一言。機体番号は言わない。",
                 "suggested_function": None,
             },
             "SAVE": {
-                "hint": "セーブです。",
-                "instruction": "キーパーのIDを呼び、シュートを止めた様子を1〜2文で伝える。",
+                "hint": "セーブ。",
+                "instruction": "『キーパー、セーブ。』のように役割と結果を単語で言い切る。反応の良さに触れるのは後ろに一言だけ。機体番号は言わない。",
                 "suggested_function": "get_highlight_details",
             },
             "INTERCEPTION": {
-                "hint": "インターセプトです。",
-                "instruction": "インターセプトしたチームとロボットIDを1〜2文で短く伝える。",
+                "hint": "カット。",
+                "instruction": "奪ったチーム名を先頭に置き、単語で言い切る（例:『トラップス、カット。』）。機体番号は言わない。",
+                "suggested_function": None,
+            },
+            "PASS": {
+                "hint": "パス。",
+                "instruction": "『チーム名＋パス』を単語で言い切る（例:『アイビス、パス。』）。通ったかどうかだけを一言で添える。機体番号は言わない。",
                 "suggested_function": None,
             },
             "BALL_OUT": {
-                "hint": "ボールアウトです。",
-                "instruction": "どちらのチームが出したか、フィールドのどの辺から出たかを1〜2文で伝える。",
+                "hint": "ボールアウト。",
+                "instruction": "『どちらが出したか』を先頭に置いて単語で短く。位置は必要なときだけ後ろに一言添える。",
                 "suggested_function": None,
             },
             "SET_PLAY": {
-                "hint": "セットプレーです。",
-                "instruction": "セットプレーの種類と対象チームを1〜2文で伝える。",
+                "hint": "セットプレー。",
+                "instruction": "最初のひと息で『対象チーム＋セットプレーの種類』を言い切る。補足はその後ろに1文まで。",
                 "suggested_function": "get_game_state",
             },
             "KICKOFF": {
-                "hint": "キックオフです。",
-                "instruction": "キックオフを行うチームを1〜2文で伝える。前半・後半の文脈があれば言及する。",
+                "hint": "キックオフ。",
+                "instruction": "最初のひと息で『キックオフを行うチーム』を言い切る。前半・後半などの文脈は、その後ろに一言だけ。",
                 "suggested_function": "get_game_state",
             },
             "PENALTY": {
-                "hint": "ペナルティーキックです。",
-                "instruction": "PKを行うチームと相手チームを1〜2文で伝える。緊張感のある状況を短く表現する。",
+                "hint": "ペナルティーキック。",
+                "instruction": "最初のひと息で『PKを行うチーム』を言い切る。相手チームや緊張感の表現は後ろに短く添える。",
                 "suggested_function": "get_game_state",
             },
             "FREE_KICK": {
-                "hint": "フリーキックです。",
-                "instruction": "フリーキックを行うチームを1〜2文で伝える。インダイレクトの場合は直接ゴールを狙えない点を端的に補足する。",
+                "hint": "フリーキック。",
+                "instruction": "最初のひと息で『フリーキックを行うチーム』を言い切る。インダイレクトの場合のみ、直接ゴールを狙えない点を後ろに一言補足する。",
                 "suggested_function": "get_game_state",
             },
             "BALL_PLACEMENT": {
-                "hint": "ボールプレイスメントです。",
-                "instruction": "ボールプレイスメントを行うチームを1〜2文で伝える。指定位置がある場合は『センターサークル付近』『自陣・敵陣』などの大まかな位置を自然に伝え、数値の座標（XやY）は直接読み上げないこと。",
+                "hint": "ボールプレイスメント。",
+                "instruction": "最初のひと息で『ボールプレイスメントを行うチーム』を言い切る。指定位置に触れる場合は後ろに回し、『センターサークル付近』『自陣・敵陣』のような大まかな表現にする。数値の座標（XやY）と左右の言及は禁止。",
                 "suggested_function": "get_game_state",
             },
             "YELLOW_CARD": {
-                "hint": "イエローカードです。",
-                "instruction": "警告（イエローカード）が出されたチームを1〜2文で明確に伝える。一時退場や数的不利について短く触れる。",
+                "hint": "イエローカード。",
+                "instruction": "最初のひと息で『警告を受けたチーム』を言い切る。一時退場や数的不利は、その後ろに一言。反則を繰り返している機体がいる場合に限り、番号を1回だけ添えてよい。",
                 "suggested_function": "get_team_cards_and_fouls",
             },
             "RED_CARD": {
-                "hint": "レッドカードです。",
-                "instruction": "退場（レッドカード）が出されたチームを1〜2文で明確に伝える。今後の数的不利について短く触れる。",
+                "hint": "レッドカード。",
+                "instruction": "最初のひと息で『退場になったチーム』を言い切る。今後の数的不利は、その後ろに一言。",
                 "suggested_function": "get_team_cards_and_fouls",
             },
             "BALL_PLACEMENT_SUCCEEDED": {
-                "hint": "ボールプレイスメント成功です。",
-                "instruction": "配置したチームと、所要時間・精度があれば1〜2文で簡潔に伝える。",
+                "hint": "ボールプレイスメント成功。",
+                "instruction": "最初のひと息で『配置したチームと成功』を言い切る。所要時間や精度は後ろに一言だけ添える。",
                 "suggested_function": "get_game_state",
             },
             "BALL_PLACEMENT_FAILED": {
-                "hint": "ボールプレイスメント失敗です。",
-                "instruction": "失敗したチームと、残り距離などの理由を1〜2文で短く伝える。",
+                "hint": "ボールプレイスメント失敗。",
+                "instruction": "最初のひと息で『失敗したチーム』を言い切る。残り距離などの理由は後ろに短く添える。",
                 "suggested_function": "get_game_state",
             },
             "FOUL": {
-                "hint": "ファールです。",
-                "instruction": "ファールの種類名と違反内容を1〜2文で具体的に説明する。数値がある場合は日本語で読み上げる。",
+                "hint": "ファール。",
+                "instruction": "最初のひと息で『反則したチームと、何の反則か』を言い切る。基準値との比較や詳しい説明は後ろに回す（例:『トラップス、速度超過。秒速7.2メートル、制限は6.5メートルです。』）。数値は日本語で読み上げる。機体番号は原則言わない。",
                 "suggested_function": "get_game_state",
             },
             "COLLISION": {
-                "hint": "接触です。",
-                "instruction": "接触したロボットと状況を1〜2文で短く伝える。",
+                "hint": "接触。",
+                "instruction": "『どちらとどちらが接触したか』をチーム名で単語で言い切る。機体番号は言わない。",
                 "suggested_function": "get_game_state",
             },
             "INVALID_GOAL": {
-                "hint": "ゴールは認められません。",
-                "instruction": "無効ゴールになった理由や対象チームを、データに基づいて簡潔に伝える。",
+                "hint": "ノーゴール。",
+                "instruction": "最初のひと息で『ゴールが認められなかったこと』を言い切る。理由や対象チームは、データに基づいて後ろに簡潔に添える。",
                 "suggested_function": "get_game_state",
             },
             "PENALTY_KICK_FAILED": {
-                "hint": "ペナルティーキック失敗です。",
-                "instruction": "失敗したチームとボール位置を短く伝える。",
+                "hint": "PK失敗。",
+                "instruction": "最初のひと息で『失敗したチーム』を言い切る。ボール位置などは後ろに短く。",
                 "suggested_function": "get_game_state",
             },
             "NO_PROGRESS": {
-                "hint": "試合進行が止まっています。",
-                "instruction": "ノープログレスの発生位置や経過時間があれば伝える。",
+                "hint": "試合が動きません。",
+                "instruction": "最初のひと息で『進行が止まっていること』を言い切る。発生位置や経過時間は後ろに添える。",
                 "suggested_function": "get_game_state",
             },
             "BOT_SUBSTITUTION": {
-                "hint": "ロボット交代です。",
-                "instruction": "交代を行うチームを短く伝える。",
-                "suggested_function": "get_game_state",
+                "hint": "ロボット交代。",
+                "instruction": "最初のひと息で『交代するチーム』を言い切る。補足は一言まで。SSLのロボット交代は人間のサッカーのような戦術的交代ではなく、バッテリー切れや故障・転倒による退場が大半です。『戦術的な交代』『切り札の投入』といった語り方は禁止。理由を断定できないので、触れるとしても『バッテリーか不調とみられます』程度にとどめること。",
+                "suggested_function": "get_ssl_rule",
             },
             "CHALLENGE_FLAG": {
-                "hint": "チャレンジフラッグです。",
-                "instruction": "チャレンジを要求したチームを短く伝える。",
+                "hint": "チャレンジフラッグ。",
+                "instruction": "最初のひと息で『チャレンジを要求したチーム』を言い切る。補足は一言まで。",
                 "suggested_function": "get_game_state",
             },
             "EMERGENCY_STOP": {
-                "hint": "エマージェンシーストップです。",
-                "instruction": "緊急停止が発生したことと対象チームを明確に伝える。",
+                "hint": "エマージェンシーストップ。",
+                "instruction": "最初のひと息で『緊急停止が出たこと』と対象チームを言い切る。",
                 "suggested_function": "get_game_state",
             },
             "PREPARED": {
-                "hint": "再開準備完了です。",
-                "instruction": "再開準備が整ったことを短く伝える。所要時間があれば補足する。",
+                "hint": "再開準備完了。",
+                "instruction": "『再開準備が整ったこと』を短く伝える。所要時間は必要なときだけ後ろに添える。",
                 "suggested_function": "get_game_state",
             },
             "TIMEOUT": {
-                "hint": "タイムアウトです。",
-                "instruction": "タイムアウトを取ったチームを短く伝える。",
+                "hint": "タイムアウト。",
+                "instruction": "最初のひと息で『タイムアウトを取ったチーム』を言い切る。",
                 "suggested_function": "get_game_state",
             },
             "HALT": {
-                "hint": "ハルトです。",
+                "hint": "ハルト。",
                 "instruction": "試合が一時停止したことを短く伝える。",
                 "suggested_function": None,
             },
             "STOP": {
-                "hint": "ストップです。",
+                "hint": "ストップ。",
                 "instruction": "試合がストップ状態になったことを短く伝える。",
                 "suggested_function": None,
             },
+            "HALF_TIME": {
+                "hint": "ハーフタイム。",
+                "instruction": "最初のひと息でハーフタイムに入ったことと現在のスコアを言い切る。前半の総括はその後ろに2文まで。",
+                "suggested_function": "get_game_state",
+            },
+            "GAME_END": {
+                "hint": "試合終了。",
+                "instruction": "最初のひと息で『試合終了』と最終スコアを言い切る。スコアは勝ったチームを先に読む。総括はその後ろに2文まで。",
+                "suggested_function": "get_game_state",
+            },
             "INPLAY_START": {
-                "hint": "プレー再開です。",
-                "instruction": "プレーが再開したことを短く伝える。",
+                "hint": "プレー再開。",
+                "instruction": "『再開。』のように単語で短く伝える。ここから先は単語中心の実況に切り替える。",
                 "suggested_function": None,
             },
         }
@@ -285,6 +304,7 @@ class WorldModelReader:
                     "試合停止・膠着状態です。変な沈黙を作らず、直ちに自律して解説を展開してください。"
                     "同じ定型的な総括やチーム紹介の繰り返しは禁止。最新の視覚配置や各種ツール（カード、スタッツ、ルール、ロボット状態）"
                     "を活用し、毎回新鮮な独自の切り口で2〜3文以内で解説してください。"
+                    "結論を第1文に置き、根拠は後ろに回すこと。プレーが再開すれば途中で断ち切られます。"
                 ),
                 "context": {
                     "score": {
@@ -404,9 +424,16 @@ class WorldModelReader:
         return {
             "score": {"blue": b_score, "yellow": y_score},
             "score_formatted": score_formatted,
+            # 実況の文体（INPLAY は単語、停止中は文章）を切り替える手がかり。
+            # これが無いと system_instruction の「INPLAY 中は」が何にも紐付かない。
+            "play_phase": self._writer.get_play_phase()
+            if hasattr(self._writer, "get_play_phase")
+            else "STOPPED",
+            # 自陣・敵陣を取り違えないための内部情報。左右もプラス・マイナスも観客には
+            # 伝わらないので、位置は relative_location（自陣／敵陣／ゴール前など）で話させる。
             "team_sides": {
-                "blue": "プラス側（右陣地）" if blue_on_pos else "マイナス側（左陣地）",
-                "yellow": "マイナス側（左陣地）" if blue_on_pos else "プラス側（右陣地）",
+                "blue": "内部参照専用（音声化禁止）: 自陣は座標X>0側" if blue_on_pos else "内部参照専用（音声化禁止）: 自陣は座標X<0側",
+                "yellow": "内部参照専用（音声化禁止）: 自陣は座標X<0側" if blue_on_pos else "内部参照専用（音声化禁止）: 自陣は座標X>0側",
             },
             "elapsed_minutes": context.elapsed_seconds / 60.0,
             "momentum": context.momentum,
@@ -414,13 +441,13 @@ class WorldModelReader:
         }
 
     _ANALYSIS_INSTRUCTIONS: Dict[str, str] = {
-        "goal_replay": "直前のゴールを詳しく振り返る。シュート速度、距離、シューターのID、スコアの変動を2〜3文以内で具体的に伝える。",
+        "goal_replay": "直前のゴールを振り返る。第1文でスコアの変動を言い切り、シュート速度や距離はその後ろに置く。2〜3文以内。得点者の番号は、番号自体が話の中身になるときだけ1回添えてよい。",
         "goal_under_review": "現在ゴールかどうかレフェリーの判定・確認（VAR）中です。シュートの状況に触れつつ、審判の最終判定を待っている状況を2〜3文以内で伝えてください。判定前に勝手に『外れた』『無得点』『ノーゴール』と断定することは絶対に禁止です。同じ文言を繰り返さず一度だけ伝えて発話を終えてください。",
-        "shot_analysis": "直前のシュートを分析する。コース、速度、キーパーの反応を2〜3文以内で整理して伝える。",
-        "save_highlight": "直前のセーブを分析する。反応速度やポジショニングを2〜3文以内で具体的に伝える。",
-        "game_summary": "ここまでの試合を総括する。スコア、主要なハイライト、両チームの戦い方を2〜3文以内で分析する。",
+        "shot_analysis": "直前のシュートを分析する。第1文で結論（惜しかったのか、対応されたのか）を言い切り、コース・速度・キーパーの反応はその後ろに。2〜3文以内。機体番号は使わない。",
+        "save_highlight": "直前のセーブを分析する。第1文でキーパーが止めたことを言い切り、反応速度やポジショニングはその後ろに。2〜3文以内。際立ったセーブのときだけ、キーパーの番号を最後に1回添えてよい。",
+        "game_summary": "ここまでの試合を総括する。第1文はスコアと流れの結論。ハイライトや両チームの戦い方はその後ろに。2〜3文以内。",
         "team_introduction": "両チームの特徴を紹介する。注目点を2〜3文以内で簡潔に伝える。",
-        "tactical_analysis": "現在の戦術的状況を分析する。数的優位、攻撃パターンを2〜3文以内で整理して伝える。",
+        "tactical_analysis": "現在の戦術的状況を分析する。第1文でどちらが優位かを言い切り、数的優位や攻撃パターンの根拠はその後ろに。2〜3文以内。",
     }
 
     def _determine_analysis_type(self, context: GameContext, highlights: list) -> str:

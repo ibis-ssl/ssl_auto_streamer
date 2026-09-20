@@ -297,7 +297,10 @@ class WorldModelWriter:
     ) -> str:
         """Return a human-readable Japanese location description relative to team side or field.
 
-        Example: '敵陣ゴール前', '敵陣右サイド', '自陣中央', 'センターサークル付近'
+        Example: '敵陣ゴール前', '敵陣サイド', '自陣中央', 'センターサークル付近'
+
+        左右は観客の立ち位置で反転して伝わらないので、横方向は「サイドか中央か」までしか
+        表さない。奥行きは自陣・敵陣というチーム相対の軸なので、そのまま使える。
         """
         with self._lock:
             dist_center = math.hypot(x, y)
@@ -306,9 +309,9 @@ class WorldModelWriter:
 
             y_desc = ""
             if abs(y) > self._field_width * 0.25:
-                y_desc = "右サイド" if y < 0 else "左サイド"
+                y_desc = "サイド"
             elif abs(y) > 0.5:
-                y_desc = "右寄り" if y < 0 else "左寄り"
+                y_desc = "サイド寄り"
             else:
                 y_desc = "中央"
 
@@ -332,7 +335,7 @@ class WorldModelWriter:
                     return x_desc
                 return f"{x_desc}{y_desc}"
             else:
-                half_desc = "右陣地（プラス側）" if x > 0 else "左陣地（マイナス側）"
+                half_desc = "プラス側の陣地" if x > 0 else "マイナス側の陣地"
                 if abs(x) <= 0.8:
                     half_desc = "中盤"
                 return f"{half_desc}{y_desc}"
@@ -647,6 +650,17 @@ class WorldModelWriter:
                 return True
             return self._play_situation_name.startswith("PREPARE_")
 
+    def get_play_phase(self) -> str:
+        """プレー中か停止中かの2値。実況の文体（単語か文章か）の切り替えに使う。
+
+        GC のコマンドは NORMAL_START / FORCE_START の間だけボールが生きている。
+        get_game_state_data() を丸ごと組み立てずに済むよう、この判定だけを切り出す。
+        """
+        with self._lock:
+            if self._play_situation_name in ("NORMAL_START", "FORCE_START"):
+                return "INPLAY"
+            return "STOPPED"
+
     def get_game_state_data(self) -> Dict[str, Any]:
         with self._lock:
             blue_on_pos = self._is_team_defending_positive_half("blue")
@@ -678,11 +692,13 @@ class WorldModelWriter:
                 "team_sides": {
                     "blue": {
                         "defending_side": blue_side,
-                        "desc": "自陣: プラス側（右） / 攻撃方向: マイナス側（左）" if blue_on_pos else "自陣: マイナス側（左） / 攻撃方向: プラス側（右）",
+                        # 座標の向きは内部で自陣・敵陣を判定するためだけのもの。
+                        # 「プラス側」「右」は観客に伝わらないので、音声化させない。
+                        "desc": "内部参照専用（音声化禁止）: 自陣は座標X>0側、攻撃方向はX<0側" if blue_on_pos else "内部参照専用（音声化禁止）: 自陣は座標X<0側、攻撃方向はX>0側",
                     },
                     "yellow": {
                         "defending_side": yellow_side,
-                        "desc": "自陣: マイナス側（左） / 攻撃方向: プラス側（右）" if blue_on_pos else "自陣: プラス側（右） / 攻撃方向: マイナス側（左）",
+                        "desc": "内部参照専用（音声化禁止）: 自陣は座標X<0側、攻撃方向はX>0側" if blue_on_pos else "内部参照専用（音声化禁止）: 自陣は座標X>0側、攻撃方向はX<0側",
                     },
                 },
                 "robots_on_field": self._build_robot_count_summary(),
@@ -1099,10 +1115,8 @@ class WorldModelWriter:
         else:
             zone = "プラス側深く"
 
-        if y > 2.0:
-            side = "左サイド"
-        elif y < -2.0:
-            side = "右サイド"
+        if abs(y) > 2.0:
+            side = "サイド"
         else:
             side = "中央"
 

@@ -98,12 +98,15 @@ DEFAULT_CATCHUP_COOLDOWN = 8.0
 _CHAIN_INSTRUCTION = (
     "直前までに渡した一連のセットプレーの流れを、最終的な状況を主にして2〜3文でまとめて"
     "伝えてください。各段階を逐一読み上げず、「なぜ止まり、どう再開するか」が分かるように"
-    "1つの流れとして話すこと。"
+    "1つの流れとして話すこと。最終的な状況（誰の、何で再開するか）を最初のひと息で言い切り、"
+    "そこに至った理由は後ろに回すこと。途中で断ち切られても要点が残るようにする。"
 )
 
 _CATCHUP_INSTRUCTION = (
     "実況が試合の進行に遅れています。溜まっていた展開は逐一述べず、"
     "最新の状況から実況を立て直してください。1〜2文で簡潔に。"
+    "「先ほどから」「その間に」といった前置きを付けず、いま起きていることを"
+    "最初のひと息で言い切ること。"
 )
 
 
@@ -555,6 +558,11 @@ class SpeechScheduler:
                 "final": final.payload.get("event", final.payload),
                 "instruction": _CHAIN_INSTRUCTION,
             }
+            # 文体（INPLAY は単語、停止中は文章）は context.play_phase で切り替わる。
+            # まとめ送信でここを落とすと、再開直後の1本だけ文体が戻ってしまう。
+            context = final.payload.get("context")
+            if context:
+                payload["context"] = context
         else:
             payload = dict(final.payload)
 

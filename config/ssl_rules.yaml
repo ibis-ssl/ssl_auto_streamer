@@ -17,6 +17,11 @@ basic_info:
     break_time: 300
   ball_speed_limit: 6.5
   robot_speed_in_stop: 1.5
+  bot_substitution:
+    name_jp: "ロボット交代"
+    description: "STOP中などにロボットをフィールドから出し入れする手続き"
+    reality: "人間のサッカーのような戦術的な選手交代ではない。実際にはバッテリー切れ、故障・不調、転倒や部品落下による強制交代が大半"
+    note: "交代のあいだ一時的に台数が減ることはあるが、これはペナルティによる数的不利ではない"
 
 fouls:
   KEEPER_HELD_BALL:

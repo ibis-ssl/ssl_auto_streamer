@@ -146,6 +146,33 @@ async def test_setplay_chain_merges_into_one_turn():
 
 
 @run
+async def test_merged_turn_keeps_context():
+    """まとめ送信でも context を落とさない。
+
+    実況の文体（INPLAY は単語、停止中は文章）は context.play_phase で切り替わる。
+    ここで落とすと、再開直後の1本だけ文体が戻ってしまう。
+    """
+    h = Harness()
+    s = h.build()
+    s.start()
+
+    for et, phase in (("KICKOFF", "STOPPED"), ("INPLAY_START", "INPLAY")):
+        req = make(et, priority=2)
+        req.payload["context"] = {"play_phase": phase}
+        await s.submit(req)
+        await asyncio.sleep(0.05)
+
+    await settle()
+    await s.stop()
+
+    assert len(h.turns) == 1, h.turn_kinds
+    payload, _ = h.turns[0]
+    assert payload["mode"] == "reflex_chain"
+    # 最後のステップ（＝今の状況）の文脈が残ること
+    assert payload["context"] == {"play_phase": "INPLAY"}
+
+
+@run
 async def test_no_turn_is_sent_while_speaking():
     """発話中は turn を送らない = 自分で自分を中断しない。"""
     h = Harness()

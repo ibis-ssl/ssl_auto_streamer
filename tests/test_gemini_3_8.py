@@ -451,3 +451,56 @@ def test_autonomous_commentary_app_integration():
         await app._scheduler.stop()
 
     asyncio.run(_test())
+
+
+def test_reflex_payload_carries_play_phase():
+    """実況の文体（単語か文章か）を切り替える手がかりを reflex にも載せる。"""
+    import json as _json
+
+    from ssl_auto_streamer.statler.world_model_reader import WorldModelReader
+
+    writer = WorldModelWriter()
+    reader = WorldModelReader(writer)
+
+    writer._play_situation_name = "NORMAL_START"
+    req = reader.generate_reflex("SHOT", {"confidence": 1.0})
+    payload = _json.loads(reader.to_gemini_json(req))
+    assert payload["context"]["play_phase"] == "INPLAY"
+
+    writer._play_situation_name = "STOP"
+    req = reader.generate_reflex("STOP", {})
+    payload = _json.loads(reader.to_gemini_json(req))
+    assert payload["context"]["play_phase"] == "STOPPED"
+
+
+def test_inplay_reflex_instructions_do_not_demand_robot_ids():
+    """機体番号は視聴者が追えないので、実況中のテンプレートから要求しない。"""
+    from ssl_auto_streamer.statler.world_model_reader import WorldModelReader
+
+    writer = WorldModelWriter()
+    reader = WorldModelReader(writer)
+
+    for event_type in ("SHOT", "FAST_SHOT", "SAVE", "INTERCEPTION", "COLLISION"):
+        instruction = reader._reflex_templates[event_type]["instruction"]
+        assert "言わない" in instruction, event_type
+        assert "IDを" not in instruction, event_type
+
+
+def test_reflex_instructions_are_front_loaded():
+    """断ち切られても要点が残るよう、テンプレートは必ず先頭の一言を指定する。"""
+    from ssl_auto_streamer.statler.world_model_reader import WorldModelReader
+
+    writer = WorldModelWriter()
+    reader = WorldModelReader(writer)
+
+    # 状況を1語で言うだけのイベント（STOP/HALT など）には前後関係が無いので対象外。
+    exempt = {"STOP", "HALT", "PREPARED", "POSSIBLE_GOAL", "INPLAY_START"}
+    for event_type, template in reader._reflex_templates.items():
+        if event_type in exempt:
+            continue
+        instruction = template["instruction"]
+        assert (
+            "最初のひと息" in instruction
+            or "先頭" in instruction
+            or "単語で言い切る" in instruction
+        ), event_type

@@ -1176,7 +1176,8 @@ class CommentaryApp:
             # 連鎖に合流する場合は合流側の指示が入るので、ここで重ねると冗長な独白になる。
             request.event_data["autonomous_analysis"] = True
             request.event_data["instruction"] = (
-                f"{event.event_type}により試合が一時停止しました。状況を伝えた後、不自然な沈黙を作らず、"
+                f"{event.event_type}により試合が一時停止しました。まず何が起きて止まったのかを"
+                f"最初のひと息で言い切り、その後、不自然な沈黙を作らず、"
                 f"直前のプレーや両チームのポジショニング・戦況を自律して2〜3文で解説してください。"
             )
 
@@ -1628,9 +1629,11 @@ class CommentaryApp:
             }
 
         blue_on_pos = self._writer._is_team_defending_positive_half("blue")
+        # 座標の向きは自陣・敵陣を取り違えないための内部情報。左右もプラス・マイナスも
+        # 観客には伝わらないので、そのまま実況させない。
         update["team_sides"] = {
-            "blue": "自陣: プラス側（右） / 攻撃方向: マイナス側（左）" if blue_on_pos else "自陣: マイナス側（左） / 攻撃方向: プラス側（右）",
-            "yellow": "自陣: マイナス側（左） / 攻撃方向: プラス側（右）" if blue_on_pos else "自陣: プラス側（右） / 攻撃方向: マイナス側（左）",
+            "blue": "内部参照専用（音声化禁止）: 自陣は座標X>0側、攻撃方向はX<0側" if blue_on_pos else "内部参照専用（音声化禁止）: 自陣は座標X<0側、攻撃方向はX>0側",
+            "yellow": "内部参照専用（音声化禁止）: 自陣は座標X<0側、攻撃方向はX>0側" if blue_on_pos else "内部参照専用（音声化禁止）: 自陣は座標X>0側、攻撃方向はX<0側",
         }
 
         update_json = json.dumps(update, ensure_ascii=False, indent=2)
