@@ -43,6 +43,9 @@ from ssl_auto_streamer.audio_mode import (
     uses_server_audio,
 )
 from ssl_auto_streamer.commentary import (
+    DEFAULT_BACKLOG_DELAY,
+    DEFAULT_BACKLOG_EVENTS,
+    DEFAULT_CATCHUP_COOLDOWN,
     SETPLAY_CHAIN,
     SpeechRequest,
     SpeechScheduler,
@@ -87,6 +90,15 @@ class CommentaryApp:
         # 発話スケジューラの生成で使うため、ここで先に読む
         self._chain_hold_window = float(commentary_cfg.get("chain_hold_window", 2.0))
         self._max_chain_hold = float(commentary_cfg.get("max_chain_hold", 4.0))
+        self._backlog_delay = float(
+            commentary_cfg.get("backlog_delay", DEFAULT_BACKLOG_DELAY)
+        )
+        self._backlog_events = int(
+            commentary_cfg.get("backlog_events", DEFAULT_BACKLOG_EVENTS)
+        )
+        self._catchup_cooldown = float(
+            commentary_cfg.get("catchup_cooldown", DEFAULT_CATCHUP_COOLDOWN)
+        )
         analysis_agent_cfg = config.get("analysis_agent", {})
 
         raw_audio_output_mode = audio_cfg.get("output_mode", DEFAULT_AUDIO_OUTPUT_MODE)
@@ -188,11 +200,16 @@ class CommentaryApp:
             send_context=self._gemini_client.send_context,
             send_turn=self._send_scheduled_turn,
             is_speaking=lambda: self._is_speaking,
+            can_interrupt=lambda: self._can_interrupt_speech,
             clear_audio=self._on_scheduler_barge_in,
             on_dropped=self._ai_logger.log_dropped_stale,
             on_chain_merged=self._ai_logger.log_chain_merged,
+            on_catchup=self._ai_logger.log_catchup,
             hold_window=self._chain_hold_window,
             max_chain_hold=self._max_chain_hold,
+            backlog_delay=self._backlog_delay,
+            backlog_events=self._backlog_events,
+            catchup_cooldown=self._catchup_cooldown,
         )
 
         # Visual Streamer for Gemini 3.8 Live
@@ -508,6 +525,23 @@ class CommentaryApp:
         if uses_server_audio(self._audio_output_mode) and self._audio_output.is_playing:
             return True
         if self._client_playback_remaining > 0.0:
+            return True
+        return False
+
+    @property
+    def _can_interrupt_speech(self) -> bool:
+        """今の発話を断ち切る意味があるか。
+
+        要求しただけでまだ音声が1バイトも返ってきていない間は False。ここで切ると、
+        何も喋っていないターンを潰して要求し直すだけで、すぐ同じ状態に戻る
+        （＝滞留を理由にした立て直しが無限に空回りする）。
+        """
+        if self._audio_since_request:
+            return True
+        if self._client_playback_remaining > 0.0:
+            # 生成は終わっていても、ブラウザにはまだ数秒分が詰まっている。
+            return True
+        if uses_server_audio(self._audio_output_mode) and self._audio_output.is_playing:
             return True
         return False
 
@@ -1446,14 +1480,18 @@ class CommentaryApp:
             return False
         return event_type in SETPLAY_CHAIN.get(last, set())
 
-    def _on_scheduler_barge_in(self) -> None:
-        """スケジューラが重要事象で割り込むときに、再生中の音声を捨てる。"""
+    def _on_scheduler_barge_in(self, reason: str = "barge_in_by_priority") -> None:
+        """スケジューラが割り込むときに、再生中の音声を捨てる。
+
+        reason は "barge_in_by_priority"（得点などの重要事象）か
+        "catchup_backlog"（待たせすぎたので最新から立て直す）。
+        """
         discarded = self._clear_audio_output()
         if self._current_turn_id:
             self._ai_logger.log_utterance_interrupted(
                 self._current_turn_id,
                 discarded,
-                reason="barge_in_by_priority",
+                reason=reason,
                 discarded_ms=self._last_client_discarded_ms,
             )
         self._last_client_discarded_ms = None
@@ -1537,9 +1575,21 @@ class CommentaryApp:
         self._max_chain_hold = float(
             commentary_cfg.get("max_chain_hold", self._max_chain_hold)
         )
+        self._backlog_delay = float(
+            commentary_cfg.get("backlog_delay", self._backlog_delay)
+        )
+        self._backlog_events = int(
+            commentary_cfg.get("backlog_events", self._backlog_events)
+        )
+        self._catchup_cooldown = float(
+            commentary_cfg.get("catchup_cooldown", self._catchup_cooldown)
+        )
         self._scheduler.update_config(
             hold_window=self._chain_hold_window,
             max_chain_hold=self._max_chain_hold,
+            backlog_delay=self._backlog_delay,
+            backlog_events=self._backlog_events,
+            catchup_cooldown=self._catchup_cooldown,
         )
         self._set_audio_output_mode(
             audio_cfg.get("output_mode", self._audio_output_mode)

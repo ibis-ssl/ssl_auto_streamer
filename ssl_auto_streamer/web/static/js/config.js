@@ -23,6 +23,9 @@ function populateForm(cfg) {
   setVal('cfg-silence-threshold', commentary.analyst_silence_threshold || '');
   setVal('cfg-chain-hold-window', commentary.chain_hold_window ?? '');
   setVal('cfg-max-chain-hold', commentary.max_chain_hold ?? '');
+  setVal('cfg-backlog-delay', commentary.backlog_delay ?? '');
+  setVal('cfg-backlog-events', commentary.backlog_events ?? '');
+  setVal('cfg-catchup-cooldown', commentary.catchup_cooldown ?? '');
   setVal('cfg-barge-in', commentary.barge_in || 'scheduler');
   setVal('cfg-update-rate', commentary.writer_update_rate || '');
 
@@ -48,6 +51,9 @@ async function applyConfig() {
       analyst_silence_threshold: parseFloat(getVal('cfg-silence-threshold')) || undefined,
       chain_hold_window: parseFloat(getVal('cfg-chain-hold-window')) || undefined,
       max_chain_hold: parseFloat(getVal('cfg-max-chain-hold')) || undefined,
+      backlog_delay: parseFloat(getVal('cfg-backlog-delay')) || undefined,
+      backlog_events: parseInt(getVal('cfg-backlog-events'), 10) || undefined,
+      catchup_cooldown: parseFloat(getVal('cfg-catchup-cooldown')) || undefined,
       barge_in: getVal('cfg-barge-in') || undefined,
       writer_update_rate: parseFloat(getVal('cfg-update-rate')) || undefined,
     },

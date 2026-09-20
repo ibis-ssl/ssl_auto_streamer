@@ -399,6 +399,21 @@
             <span class="form-helper">流れが続いても、この秒数を超えたら区切って実況します</span>
           </div>
           <div class="form-group">
+            <label class="form-label" for="cfg-backlog-delay">立て直しまでの遅延 (秒)</label>
+            <input type="number" id="cfg-backlog-delay" step="0.5" placeholder="6.0" class="m3-input">
+            <span class="form-helper">待たせているイベントがこの秒数より古くなったら、発話を中断して最新の状況から実況し直します</span>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="cfg-backlog-events">立て直しに必要な滞留件数</label>
+            <input type="number" id="cfg-backlog-events" step="1" placeholder="3" class="m3-input">
+            <span class="form-helper">待たせているイベントがこの件数に達したときだけ中断します（遅延とこの件数の両方が揃ったとき）</span>
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="cfg-catchup-cooldown">立て直しの最小間隔 (秒)</label>
+            <input type="number" id="cfg-catchup-cooldown" step="0.5" placeholder="8.0" class="m3-input">
+            <span class="form-helper">立て直しの連発を防ぎます。短すぎると立て直した実況まで自分で切ってしまいます</span>
+          </div>
+          <div class="form-group">
             <label class="form-label" for="cfg-barge-in">割り込み制御</label>
             <select id="cfg-barge-in" class="m3-input">
               <option value="scheduler">scheduler（推奨: 発話が終わるまで待ち、得点のみ割り込む）</option>

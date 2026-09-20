@@ -13,7 +13,10 @@ audio:
   output_mode: client
 commentary:
   analyst_silence_threshold: 8
+  backlog_delay: 6.0
+  backlog_events: 3
   barge_in: scheduler
+  catchup_cooldown: 8.0
   chain_hold_window: 2.0
   interrupt_priority_threshold: 3
   max_chain_hold: 4.0
