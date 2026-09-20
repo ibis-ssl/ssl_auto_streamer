@@ -57,14 +57,26 @@ SENTENCE_ENDINGS = ("。", "！", "？", "!", "?", "」", "…")
 # これ未満の再生時間で切られた発話は、聞き手には断片にしか聞こえない。
 HARMFUL_PLAYED_MS_THRESHOLD = 3000
 
+# 鮮度のために意図して断ち切る中断。聞き手には途切れて聞こえるが、事故ではなく
+# 設計上の判断なので「有害中断」には数えない（数えると改善が悪化に見える）。
+INTENTIONAL_INTERRUPT_REASONS = frozenset({"catchup_backlog"})
 
-def is_harmful_interruption(status: str, played_ms: int, transcription: str) -> bool:
+
+def is_harmful_interruption(
+    status: str,
+    played_ms: int,
+    transcription: str,
+    reason: Optional[str] = None,
+) -> bool:
     """聞き手に「途切れた」と感じさせる中断かどうかを判定する。
 
     中断シグナル自体は音声が鳴り終わった後に届くことも多く、その場合は無害。
     有害なのは、短時間で切られたか、文が終わりきっていない場合。
+    ただし意図した立て直しは、切った側の判断なので有害には数えない。
     """
     if not status.startswith("interrupted"):
+        return False
+    if reason in INTENTIONAL_INTERRUPT_REASONS:
         return False
     if played_ms < HARMFUL_PLAYED_MS_THRESHOLD:
         return True
@@ -234,6 +246,17 @@ class AiActivityLogger:
             "steps": steps,
             "step_count": len(steps),
             "hold_sec": round(hold_sec, 2),
+        })
+
+    def log_catchup(self, steps: List[str], waited_sec: float) -> None:
+        """滞留が溜まり、発話を断ち切って最新から実況を立て直したことを記録する。"""
+        if not self._enabled:
+            return
+        self._write_record({
+            "event": "catchup",
+            "steps": steps,
+            "step_count": len(steps),
+            "waited_sec": round(waited_sec, 2),
         })
 
     def start_turn(
@@ -471,8 +494,9 @@ class AiActivityLogger:
                 "latency_to_first_audio_ms": ttfb_ms,
                 "audio_discarded_ms": int(ctx.audio_discarded_bytes / BYTES_PER_MS),
                 "harmful": is_harmful_interruption(
-                    ctx.status, ctx.audio_played_duration_ms, full_text
+                    ctx.status, ctx.audio_played_duration_ms, full_text, reason
                 ),
+                "intentional": reason in INTENTIONAL_INTERRUPT_REASONS,
             }
 
         self._write_record(record)
