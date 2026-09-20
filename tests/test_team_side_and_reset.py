@@ -94,7 +94,7 @@ def test_relative_location_description():
     # Since ibis defends X > 0, X = -1.18 is in opponent territory (敵陣)
     desc_ibis_attack = writer.get_relative_location_desc(-1.18, -1.10, team="yellow")
     assert "敵陣" in desc_ibis_attack
-    assert "右" in desc_ibis_attack or "サイド" in desc_ibis_attack or "寄り" in desc_ibis_attack
+    assert "サイド" in desc_ibis_attack or "中央" in desc_ibis_attack
 
     # Same coordinates for blue (TRAPS):
     # Since TRAPS defends X < 0, X = -1.18 is in own territory (自陣)
@@ -115,3 +115,34 @@ def test_game_state_data_contains_sides_and_formatted_score():
     assert "team_sides" in state
     assert state["team_sides"]["yellow"]["defending_side"] == "positive_half"
     assert state["team_sides"]["blue"]["defending_side"] == "negative_half"
+
+
+def test_location_descriptions_never_mention_left_or_right():
+    """左右は観客の立ち位置で反転して伝わらないので、位置表現に混ぜない。"""
+    writer = WorldModelWriter()
+    writer._blue_team_on_positive_half = False
+
+    for x in (-4.5, -2.0, -0.2, 0.0, 1.5, 4.5):
+        for y in (-3.0, -1.0, 0.0, 1.0, 3.0):
+            for team in ("blue", "yellow", None):
+                desc = writer.get_relative_location_desc(x, y, team=team)
+                assert "右" not in desc and "左" not in desc, (x, y, team, desc)
+
+    writer._current_ball_pos = (2.0, 3.0, 0.0)
+    writer._ball_trajectory.append((0.0, 2.0, 3.0))
+    summary = writer._generate_ball_summary()
+    assert "右" not in summary and "左" not in summary, summary
+
+
+def test_play_phase_tracks_ball_liveness():
+    """実況の文体を切り替えるための2値。GC コマンドから導く。"""
+    writer = WorldModelWriter()
+
+    writer._play_situation_name = "NORMAL_START"
+    assert writer.get_play_phase() == "INPLAY"
+    writer._play_situation_name = "FORCE_START"
+    assert writer.get_play_phase() == "INPLAY"
+
+    for stopped in ("STOP", "HALT", "PREPARE_KICKOFF_BLUE", "BALL_PLACEMENT_YELLOW", "UNKNOWN"):
+        writer._play_situation_name = stopped
+        assert writer.get_play_phase() == "STOPPED", stopped
