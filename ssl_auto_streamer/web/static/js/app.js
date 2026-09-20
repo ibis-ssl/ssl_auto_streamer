@@ -116,9 +116,9 @@ document.addEventListener('DOMContentLoaded', () => {
   // Sound toggle button
   const soundBtn = document.getElementById('sound-toggle-btn');
   soundBtn.addEventListener('click', () => {
-    const enabled = soundManager.toggle();
-    soundBtn.textContent = enabled ? '🔊 効果音' : '🔇 効果音';
-    soundBtn.classList.toggle('active', enabled);
+    const enabled = !soundManager.isEnabled();
+    setSoundEnabled(enabled);
+    // AudioContext の初期化はユーザー操作の中でしか通らない
     if (enabled) soundManager.warmup();
   });
   soundBtn.classList.add('active');
@@ -198,7 +198,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   document.getElementById('toggle-sound').addEventListener('change', (e) => {
-    wsClient.send({ type: 'overlay_control', action: 'sound_enabled', value: e.target.checked });
+    setSoundEnabled(e.target.checked);
   });
 
   document.getElementById('toggle-field').addEventListener('change', (e) => {
@@ -320,7 +320,36 @@ function handleMessage(msg) {
     }
   } else if (msg.type === 'audio_output_status') {
     updateClientAudioUI();
+  } else if (msg.type === 'overlay_control') {
+    if (msg.action === 'sound_enabled') applySoundEnabled(msg.value !== false);
   }
+}
+
+// ===== 効果音のON/OFF =====
+// ダッシュボードとオーバーレイ（別タブ / OBS）はそれぞれ独立した SoundManager を
+// 持っている。以前はヘッダのボタンが手元だけ、フッターのスイッチがオーバーレイだけを
+// 止めていたため、どちらを押しても片方が鳴り続けていた。
+// サーバは overlay_control を送信元も含む全クライアントへ配るので、
+// 切り替えは必ずここを通して全員で揃える。
+
+/** 受け取った状態を、この画面の音とUIに反映する。 */
+function applySoundEnabled(enabled) {
+  enabled ? soundManager.enable() : soundManager.disable();
+
+  const btn = document.getElementById('sound-toggle-btn');
+  if (btn) {
+    btn.textContent = enabled ? '🔊 効果音' : '🔇 効果音';
+    btn.classList.toggle('active', enabled);
+  }
+  const sw = document.getElementById('toggle-sound');
+  if (sw) sw.checked = enabled;
+}
+
+/** 切り替えを全クライアントへ通知する。 */
+function setSoundEnabled(enabled) {
+  // WSが切れていても手元だけは必ず止める。戻ってきたブロードキャストは同じ値なので二重適用でも害はない。
+  applySoundEnabled(enabled);
+  wsClient.send({ type: 'overlay_control', action: 'sound_enabled', value: enabled });
 }
 
 function updateDashboard(state) {
