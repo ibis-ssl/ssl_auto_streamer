@@ -390,37 +390,28 @@
           </div>
           <div class="form-group">
             <label class="form-label" for="cfg-chain-hold-window">連鎖待ち時間 (秒)</label>
-            <input type="number" id="cfg-chain-hold-window" step="0.5" placeholder="2.0" class="m3-input">
+            <input type="number" id="cfg-chain-hold-window" min="0" step="0.5" placeholder="2.0" class="m3-input">
             <span class="form-helper">ファール→ストップ→配置のような定型の流れを1本にまとめるため、次の展開をこの秒数だけ待ちます</span>
           </div>
           <div class="form-group">
             <label class="form-label" for="cfg-max-chain-hold">連鎖待ちの上限 (秒)</label>
-            <input type="number" id="cfg-max-chain-hold" step="0.5" placeholder="4.0" class="m3-input">
+            <input type="number" id="cfg-max-chain-hold" min="0" step="0.5" placeholder="4.0" class="m3-input">
             <span class="form-helper">流れが続いても、この秒数を超えたら区切って実況します</span>
           </div>
           <div class="form-group">
             <label class="form-label" for="cfg-backlog-delay">立て直しまでの遅延 (秒)</label>
-            <input type="number" id="cfg-backlog-delay" step="0.5" placeholder="6.0" class="m3-input">
+            <input type="number" id="cfg-backlog-delay" min="0" step="0.5" placeholder="6.0" class="m3-input">
             <span class="form-helper">待たせているイベントがこの秒数より古くなったら、発話を中断して最新の状況から実況し直します</span>
           </div>
           <div class="form-group">
             <label class="form-label" for="cfg-backlog-events">立て直しに必要な滞留件数</label>
-            <input type="number" id="cfg-backlog-events" step="1" placeholder="3" class="m3-input">
+            <input type="number" id="cfg-backlog-events" min="1" step="1" placeholder="3" class="m3-input">
             <span class="form-helper">待たせているイベントがこの件数に達したときだけ中断します（遅延とこの件数の両方が揃ったとき）</span>
           </div>
           <div class="form-group">
             <label class="form-label" for="cfg-catchup-cooldown">立て直しの最小間隔 (秒)</label>
-            <input type="number" id="cfg-catchup-cooldown" step="0.5" placeholder="8.0" class="m3-input">
+            <input type="number" id="cfg-catchup-cooldown" min="0" step="0.5" placeholder="8.0" class="m3-input">
             <span class="form-helper">立て直しの連発を防ぎます。短すぎると立て直した実況まで自分で切ってしまいます</span>
-          </div>
-          <div class="form-group">
-            <label class="form-label" for="cfg-barge-in">割り込み制御</label>
-            <select id="cfg-barge-in" class="m3-input">
-              <option value="scheduler">scheduler（推奨: 発話が終わるまで待ち、得点のみ割り込む）</option>
-              <option value="auto">auto（旧方式: Gemini任せ・中断が多い）</option>
-              <option value="rule_based">rule_based（旧方式: 優先度閾値）</option>
-            </select>
-            <span class="form-helper">実況を途切れさせないための制御方式</span>
           </div>
           <div class="form-group">
             <label class="form-label" for="cfg-update-rate">状況更新レート (Hz)</label>

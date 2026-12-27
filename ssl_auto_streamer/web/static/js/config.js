@@ -26,7 +26,6 @@ function populateForm(cfg) {
   setVal('cfg-backlog-delay', commentary.backlog_delay ?? '');
   setVal('cfg-backlog-events', commentary.backlog_events ?? '');
   setVal('cfg-catchup-cooldown', commentary.catchup_cooldown ?? '');
-  setVal('cfg-barge-in', commentary.barge_in || 'scheduler');
   setVal('cfg-update-rate', commentary.writer_update_rate || '');
 
   setVal('cfg-gemini-model', gemini.model || '');
@@ -49,12 +48,11 @@ async function applyConfig() {
     ssl: {},
     commentary: {
       analyst_silence_threshold: parseFloat(getVal('cfg-silence-threshold')) || undefined,
-      chain_hold_window: parseFloat(getVal('cfg-chain-hold-window')) || undefined,
-      max_chain_hold: parseFloat(getVal('cfg-max-chain-hold')) || undefined,
-      backlog_delay: parseFloat(getVal('cfg-backlog-delay')) || undefined,
-      backlog_events: parseInt(getVal('cfg-backlog-events'), 10) || undefined,
-      catchup_cooldown: parseFloat(getVal('cfg-catchup-cooldown')) || undefined,
-      barge_in: getVal('cfg-barge-in') || undefined,
+      chain_hold_window: getNum('cfg-chain-hold-window'),
+      max_chain_hold: getNum('cfg-max-chain-hold'),
+      backlog_delay: getNum('cfg-backlog-delay'),
+      backlog_events: getNum('cfg-backlog-events'),
+      catchup_cooldown: getNum('cfg-catchup-cooldown'),
       writer_update_rate: parseFloat(getVal('cfg-update-rate')) || undefined,
     },
     gemini: {
@@ -112,6 +110,12 @@ async function applyConfig() {
 function getVal(id) {
   const el = document.getElementById(id);
   return el ? el.value.trim() : '';
+}
+
+// 0 は有効な値なので、未入力や数値でないものと区別する
+function getNum(id) {
+  const value = parseFloat(getVal(id));
+  return Number.isNaN(value) ? undefined : value;
 }
 
 function cleanPayload(obj) {

@@ -1,6 +1,6 @@
 import pytest
 
-from ssl_auto_streamer.event_detector import EventDetector, _GC_EVENT_MAP
+from ssl_auto_streamer.event_detector import PASS_CLAIM_KEY, EventDetector, _GC_EVENT_MAP
 from ssl_auto_streamer.ssl import ssl_gc_common_pb2 as common_pb
 from ssl_auto_streamer.ssl import ssl_gc_game_event_pb2 as game_event_pb
 from ssl_auto_streamer.ssl import ssl_gc_referee_message_pb2 as referee_pb
@@ -391,7 +391,7 @@ def test_same_kick_does_not_fire_twice():
     assert "PASS_START" not in [e.event_type for e in second]
 
 
-def test_confirming_pass_is_muted_when_the_read_came_true():
+def test_confirming_pass_is_linked_to_the_read_that_came_true():
     detector = _inplay_detector()
     robots = [(1, "blue", 0.0, 0.0), (2, "blue", 3.0, 0.0)]
     detector.update_from_tracker(
@@ -400,7 +400,7 @@ def test_confirming_pass_is_muted_when_the_read_came_true():
     start = detector.update_from_tracker(
         _tracked_frame(10.02, (0.2, 0.0), (3.0, 0.0), robots)
     )
-    assert next(e for e in start if e.event_type == "PASS_START")
+    read = next(e for e in start if e.event_type == "PASS_START")
 
     # ボールが味方に届き、PASS が確定する
     arrived = detector.update_from_tracker(
@@ -408,8 +408,9 @@ def test_confirming_pass_is_muted_when_the_read_came_true():
     )
 
     confirming = next(e for e in arrived if e.event_type == "PASS")
-    assert confirming.metadata.get("log_only") is True, (
-        "蹴った時点で読み切った通りの結末は、もう一度喋る価値がない"
+    assert confirming.metadata[PASS_CLAIM_KEY] == read.metadata[PASS_CLAIM_KEY]
+    assert "log_only" not in confirming.metadata, (
+        "読みを喋れたかは検出器には分からないので、ここで黙らせてはいけない"
     )
 
 

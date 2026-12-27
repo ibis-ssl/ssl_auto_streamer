@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from ssl_auto_streamer.event_detector import EventDetector
+from ssl_auto_streamer.event_detector import PASS_CLAIM_KEY, EventDetector
 from ssl_auto_streamer.ssl import (
     ssl_gc_common_pb2 as common_pb,
     ssl_gc_game_event_pb2 as event_pb,
@@ -293,9 +293,10 @@ def test_scenario_3_pass_start_leads_the_confirming_pass() -> None:
     # 機体番号と座標は実況に出せないので、語れる粒度だけを持たせる。
     assert all("contest_desc" in e.metadata for e in starts)
 
-    # 読み通りに通ったパスは、もう一度喋る価値がない。
+    # 読み通りに通ったパスは、二重実況を避けられるよう元の読みに紐づいている。
     confirmations = [e for e in events if e.event_type == "PASS"]
-    assert all(e.metadata.get("log_only") is True for e in confirmations)
+    claims = {e.metadata[PASS_CLAIM_KEY] for e in starts}
+    assert all(e.metadata.get(PASS_CLAIM_KEY) in claims for e in confirmations)
 
 
 def test_ball_placement_carry_is_not_reported_as_a_pass() -> None:
