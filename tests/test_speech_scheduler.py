@@ -276,7 +276,7 @@ async def test_next_command_pre_narration_suppresses_duplicate():
     await settle()
     assert len(h.turns) == 1
 
-    await s.submit(make("FREE_KICK", priority=2))
+    await s.submit(make("FREE_KICK", priority=2, team="blue"))
     await settle()
     await s.stop()
 
@@ -580,7 +580,6 @@ def test_chain_successor_is_exempt_from_event_cooldown():
         app = CommentaryApp({
             "gemini": {"api_key": "dummy"},
             "commentary": {
-                "barge_in": "scheduler",
                 "chain_hold_window": 0.1,
                 "max_chain_hold": 1.0,
             },
@@ -644,7 +643,6 @@ def test_backlog_catchup_interrupts_speech_through_app():
         app = CommentaryApp({
             "gemini": {"api_key": "dummy"},
             "commentary": {
-                "barge_in": "scheduler",
                 # 連鎖の待ちは長く取り、立て直し以外で送出されないようにする
                 "chain_hold_window": 5.0,
                 "max_chain_hold": 5.0,
@@ -715,7 +713,6 @@ def test_backlog_catchup_waits_for_audio_to_start_in_app():
         app = CommentaryApp({
             "gemini": {"api_key": "dummy"},
             "commentary": {
-                "barge_in": "scheduler",
                 "chain_hold_window": 5.0,
                 "max_chain_hold": 5.0,
                 "backlog_delay": 0.3,
@@ -773,7 +770,6 @@ def test_tracker_events_do_not_inherit_referee_packet_seq():
         app = CommentaryApp({
             "gemini": {"api_key": "dummy"},
             "commentary": {
-                "barge_in": "scheduler",
                 "chain_hold_window": 0.05,
                 "max_chain_hold": 0.2,
             },
@@ -860,3 +856,128 @@ def test_pass_start_ttl_is_shorter_than_the_default():
     assert EVENT_TTL_OVERRIDES["PASS_START"] < DEFAULT_TRANSIENT_TTL
     assert make("PASS_START").ttl(DEFAULT_TRANSIENT_TTL) < DEFAULT_TRANSIENT_TTL
     assert make("PASS").ttl(DEFAULT_TRANSIENT_TTL) == DEFAULT_TRANSIENT_TTL
+
+
+@run
+async def test_pre_narration_does_not_hide_the_other_team():
+    """予告と違うチームで再開したら、それは初耳なので必ず伝える。"""
+    h = Harness()
+    s = h.build()
+    s.start()
+
+    await s.submit(make("BALL_PLACEMENT", priority=2, next_command="DIRECT_FREE_BLUE"))
+    await settle()
+    await s.submit(make("FREE_KICK", priority=2, team="yellow"))
+    await settle()
+    await s.stop()
+
+    assert h.turn_kinds == ["BALL_PLACEMENT", "FREE_KICK"]
+
+
+@run
+async def test_interrupted_pre_narration_is_not_treated_as_told():
+    """予告を含む発話を断ち切ったら、その予告は伝わったことにしない。"""
+    h = Harness()
+    s = h.build()
+    s.start()
+
+    await s.submit(make("BALL_PLACEMENT", priority=2, next_command="DIRECT_FREE_BLUE"))
+    await settle()
+    await s.submit(make("GOAL", priority=BARGE_IN_PRIORITY))
+    await s.submit(make("FREE_KICK", priority=2, team="blue"))
+    await settle()
+    await s.stop()
+
+    assert h.turn_kinds == ["BALL_PLACEMENT", "GOAL", "FREE_KICK"]
+
+
+@run
+async def test_confirmed_pass_is_dropped_only_after_its_read_was_narrated():
+    h = Harness()
+    s = h.build()
+    s.start()
+
+    await s.submit(make("PASS_START", pass_claim=1))
+    await settle(0.1)
+    await s.submit(make("PASS", pass_claim=1))
+    # 2本目は PASS_START がクールダウンで届かなかった場合
+    await s.submit(make("PASS", pass_claim=2))
+    await settle(0.1)
+    await s.stop()
+
+    assert h.turn_kinds == ["PASS_START", "PASS"]
+    assert h.dropped == [("PASS", "covered_by_pass_start")]
+
+
+@run
+async def test_confirmed_pass_replaces_a_read_still_waiting():
+    """読みを喋る前に結果が出たら、予測ではなく結果を1回だけ伝える。"""
+    h = Harness()
+    s = h.build()
+    s.start()
+    h.speaking = True
+
+    await s.submit(make("PASS_START", pass_claim=1))
+    await s.submit(make("PASS", pass_claim=1))
+    h.speaking = False
+    await settle(0.1)
+    await s.stop()
+
+    assert h.turn_kinds == ["PASS"]
+    assert ("PASS_START", "superseded_by_pass") in h.dropped
+
+
+@run
+async def test_zero_backlog_events_does_not_break_the_loop():
+    """設定画面で 0 を入れても、滞留なしを滞留と誤認したり落ちたりしない。"""
+    h = Harness()
+    s = h.build(backlog_events=0, backlog_delay=0.0)
+
+    assert s._backlog_pressure() is None
+    s.update_config(backlog_events=0)
+    assert s._backlog_pressure() is None
+
+
+def test_pass_is_narrated_through_app_when_its_read_was_on_cooldown():
+    """PASS_START がクールダウンで落ちても、パスそのものは実況から消えない。"""
+    from ssl_auto_streamer.app import CommentaryApp
+    from ssl_auto_streamer.event_detector import PASS_CLAIM_KEY, DetectedEvent
+
+    async def _test():
+        app = CommentaryApp({
+            "gemini": {"api_key": "dummy"},
+            "web": {"enabled": False},
+        })
+        app._connected = True
+        app._streaming = True
+        sent = []
+
+        async def mock_send_reflex(payload, priority):
+            sent.append(json.loads(payload))
+            app._turn_requested_at = 0.0  # 応答が返り、すぐ喋り終えたことにする
+
+        app._send_reflex = mock_send_reflex
+        app._scheduler.start()
+
+        async def fire(event_type, claim):
+            app._on_detected_event(
+                DetectedEvent(
+                    event_type=event_type,
+                    position=(0.0, 0.0),
+                    ball_speed=3.0,
+                    confidence=1.0,
+                    metadata={"team": "blue", PASS_CLAIM_KEY: claim},
+                )
+            )
+            await asyncio.sleep(0.25)
+
+        await fire("PASS_START", 1)
+        await fire("PASS", 1)        # 実況済みなので黙る
+        await fire("PASS_START", 2)  # 1.5秒のクールダウンで落ちる
+        await fire("PASS", 2)        # 代わりに結果を伝える
+        await app._scheduler.stop()
+
+        assert [p["event"]["type"] for p in sent] == ["PASS_START", "PASS"]
+        assert PASS_CLAIM_KEY not in json.dumps(sent, ensure_ascii=False)
+
+    asyncio.run(_test())

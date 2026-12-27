@@ -175,6 +175,9 @@ _PASS_START_VALID_SEC = 4.0
 # 「パス」と実況しないための門番（実ログでは配置中の運びを拾ってしまっていた）。
 _INPLAY_COMMANDS = {2, 3, 8, 9, 10, 11}
 
+# PASS_START と、その読み通りに通った PASS を対応づける内部キー。
+PASS_CLAIM_KEY = "_pass_claim"
+
 # 受け手争いの分類。metadata["contest"] としてそのまま渡す。
 CONTEST_TEAMMATE_CLEAR = "TEAMMATE_CLEAR"
 CONTEST_CONTESTED = "CONTESTED"
@@ -224,6 +227,7 @@ class EventDetector:
         self._last_ball_pos: Tuple[float, float] = (0.0, 0.0)
         self._blue_team_on_positive_half: Optional[bool] = None
         self._last_kick_time: Optional[float] = None
+        self._pass_claim_seq: int = 0
         # 直前に出した PASS_START の読み。確定 PASS を二重実況しないために持つ。
         self._pass_start_claim: Optional[Dict[str, Any]] = None
 
@@ -411,10 +415,10 @@ class EventDetector:
                 secondary_robot=current_possessor,
             )
             # 蹴った時点で「味方が受ける」と読んで実況済みなら、通った事実は
-            # もうニュースではない。記録だけ残して二重に喋らせない。
+            # もうニュースではない。ただし実際に喋れたかはここでは分からない
+            # （クールダウンや鮮度切れで落ちる）ので、対応関係だけを渡す。
             if self._pass_start_claim_covers(current_possessor, now):
-                pass_event.metadata["log_only"] = True
-                pass_event.metadata["covered_by"] = "PASS_START"
+                pass_event.metadata[PASS_CLAIM_KEY] = self._pass_start_claim["id"]
             self._pass_start_claim = None
             events.append(pass_event)
 
@@ -557,7 +561,10 @@ class EventDetector:
             self._pass_start_claim = None
             return None
 
+        # reset() でも巻き戻さない。スケジューラが覚えている番号と衝突させないため。
+        self._pass_claim_seq += 1
         metadata: Dict[str, Any] = {
+            PASS_CLAIM_KEY: self._pass_claim_seq,
             "team": kicker["team"],
             "contest": contest,
             "contest_desc": _CONTEST_DESCRIPTIONS[contest],
@@ -571,6 +578,7 @@ class EventDetector:
         }
 
         self._pass_start_claim = {
+            "id": self._pass_claim_seq,
             "team": kicker["team"],
             "contest": contest,
             "expires": now + _PASS_START_VALID_SEC,

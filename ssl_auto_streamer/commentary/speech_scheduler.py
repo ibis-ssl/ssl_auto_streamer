@@ -131,6 +131,10 @@ class SpeechRequest:
     packet_seq: Optional[int] = None
     # Referee の next_command。次に何が来るか分かっている場合のみ入る。
     next_command: Optional[str] = None
+    # 予告との照合に使うチーム（"blue" / "yellow"）。チームに紐づかない事象は None。
+    team: Optional[str] = None
+    # PASS_START と、その読み通りに通った PASS を対応づける識別子。
+    pass_claim: Optional[int] = None
 
     @property
     def is_transient(self) -> bool:
@@ -201,7 +205,7 @@ class SpeechScheduler:
         self._max_chain_hold = max_chain_hold
         self._transient_ttl = transient_ttl
         self._backlog_delay = backlog_delay
-        self._backlog_events = backlog_events
+        self._backlog_events = max(1, backlog_events)
         self._catchup_cooldown = catchup_cooldown
         self._tick_interval = tick_interval
         self._last_catchup_at = 0.0
@@ -210,7 +214,10 @@ class SpeechScheduler:
 
         self._chain: Optional[_Chain] = None
         self._queue: List[_Chain] = []
-        self._pre_narrated: Dict[str, float] = {}
+        # (イベント種別, チーム) -> 二重実況から守る期限
+        self._pre_narrated: Dict[Tuple[str, Optional[str]], float] = {}
+        # 最後に発話を要求した PASS_START の識別子
+        self._narrated_pass_claim: Optional[int] = None
         self._lock = asyncio.Lock()
         self._task: Optional[asyncio.Task] = None
         self._running = False
@@ -235,6 +242,10 @@ class SpeechScheduler:
             return None
         return self._chain.last_type
 
+    def has_narrated_pass(self, claim: Optional[int]) -> bool:
+        """この読みを持つ PASS_START を、すでに発話させたか。"""
+        return claim is not None and claim == self._narrated_pass_claim
+
     def update_config(
         self,
         *,
@@ -251,7 +262,7 @@ class SpeechScheduler:
         if backlog_delay is not None:
             self._backlog_delay = backlog_delay
         if backlog_events is not None:
-            self._backlog_events = backlog_events
+            self._backlog_events = max(1, backlog_events)
         if catchup_cooldown is not None:
             self._catchup_cooldown = catchup_cooldown
 
@@ -282,17 +293,24 @@ class SpeechScheduler:
 
     async def submit(self, request: SpeechRequest) -> None:
         """イベントを投入する。送信タイミングはスケジューラが決める。"""
-        if self._is_pre_narrated(request.event_type):
-            logger.info(
-                "Skipping %s (already covered by an earlier next_command mention)",
-                request.event_type,
-            )
-            self._report_dropped(request, "pre_narrated")
-            return
-
         async with self._lock:
+            if request.event_type == "PASS" and request.pass_claim is not None:
+                if self.has_narrated_pass(request.pass_claim):
+                    self._report_dropped(request, "covered_by_pass_start")
+                    return
+                # 読みを喋る前に結果が出た。予測は捨てて、結果のほうを伝える。
+                self._discard_pending_pass_start(request.pass_claim)
+
             # 文脈は常に即座に届ける。turn_complete=False なので中断は起きない。
             await self._push_context(request)
+
+            if self._is_pre_narrated(request):
+                logger.info(
+                    "Skipping %s (already covered by an earlier next_command mention)",
+                    request.event_type,
+                )
+                self._report_dropped(request, "pre_narrated")
+                return
 
             if request.priority >= BARGE_IN_PRIORITY:
                 await self._barge_in(request)
@@ -312,15 +330,34 @@ class SpeechScheduler:
 
     # ------------------------------------------------------------ 内部ヘルパ
 
-    def _is_pre_narrated(self, event_type: str) -> bool:
-        deadline = self._pre_narrated.get(event_type)
-        if deadline is None:
-            return False
-        if time.time() > deadline:
-            del self._pre_narrated[event_type]
-            return False
-        del self._pre_narrated[event_type]
-        return True
+    def _is_pre_narrated(self, request: SpeechRequest) -> bool:
+        deadline = self._pre_narrated.get((request.event_type, request.team))
+        # 同じ種別が実際に来た時点で、予告は当たり外れによらず役目を終える。
+        for key in [k for k in self._pre_narrated if k[0] == request.event_type]:
+            del self._pre_narrated[key]
+        return deadline is not None and time.time() <= deadline
+
+    def _discard_pending_pass_start(self, claim: int) -> None:
+        """送信待ちの PASS_START を取り除く。呼び出し側がロックを持つこと。"""
+        chains = list(self._queue)
+        if self._chain is not None:
+            chains.append(self._chain)
+        for chain in chains:
+            for step in [
+                s
+                for s in chain.steps
+                if s.event_type == "PASS_START" and s.pass_claim == claim
+            ]:
+                chain.steps.remove(step)
+                self._report_dropped(step, "superseded_by_pass")
+        self._queue = [c for c in self._queue if c.steps]
+        if self._chain is not None and not self._chain.steps:
+            self._chain = None
+
+    def _forget_narrated(self) -> None:
+        """発話を断ち切った。最後まで伝わったとは言えないので、重複扱いをやめる。"""
+        self._pre_narrated.clear()
+        self._narrated_pass_claim = None
 
     def _continues_chain(self, request: SpeechRequest) -> bool:
         """この要求が、開いている連鎖の続きと言えるか。"""
@@ -386,6 +423,7 @@ class SpeechScheduler:
         self._queue.clear()
         self._evicted_since = 0.0
         self._discard_audio("barge_in_by_priority")
+        self._forget_narrated()
         logger.info(
             "Barge-in by %s (priority=%d, discarding %d queued step(s))",
             request.event_type,
@@ -454,6 +492,7 @@ class SpeechScheduler:
         self._evicted_since = 0.0
         self._last_catchup_at = time.time()
         self._discard_audio("catchup_backlog")
+        self._forget_narrated()
 
         skipped = [s.event_type for s in steps if s is not latest]
         for step in steps:
@@ -562,7 +601,6 @@ class SpeechScheduler:
         skipped: Optional[List[str]] = None,
     ) -> None:
         final = steps[-1]
-        self._remember_pre_narration(final)
 
         if merged:
             payload: Dict[str, Any] = {
@@ -595,6 +633,12 @@ class SpeechScheduler:
             await self._send_turn(json.dumps(payload, ensure_ascii=False), priority)
         except Exception:
             logger.exception("Failed to send turn for %s", final.event_type)
+            return
+
+        self._remember_pre_narration(final)
+        for step in steps:
+            if step.event_type == "PASS_START" and step.pass_claim is not None:
+                self._narrated_pass_claim = step.pass_claim
 
     def _remember_pre_narration(self, request: SpeechRequest) -> None:
         """next_command に触れた場合、その事象が実際に来ても二重に喋らないようにする。"""
@@ -602,7 +646,10 @@ class SpeechScheduler:
             return
         mapped = _NEXT_COMMAND_TO_EVENT.get(request.next_command)
         if mapped:
-            self._pre_narrated[mapped] = time.time() + PRE_NARRATED_TTL
+            team = {"BLUE": "blue", "YELLOW": "yellow"}.get(
+                request.next_command.rsplit("_", 1)[-1]
+            )
+            self._pre_narrated[(mapped, team)] = time.time() + PRE_NARRATED_TTL
 
     # -------------------------------------------------------------- 背景ループ
 

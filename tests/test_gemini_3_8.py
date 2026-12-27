@@ -243,7 +243,6 @@ def test_scheduler_gates_speech_and_allows_goal_barge_in():
         config = {
             "gemini": {"api_key": "dummy"},
             "commentary": {
-                "barge_in": "scheduler",
                 "chain_hold_window": 0.05,
                 "max_chain_hold": 0.1,
             },
@@ -327,7 +326,6 @@ def test_setplay_chain_is_narrated_as_one_turn():
         config = {
             "gemini": {"api_key": "dummy"},
             "commentary": {
-                "barge_in": "scheduler",
                 "chain_hold_window": 0.1,
                 "max_chain_hold": 1.0,
             },
@@ -405,7 +403,6 @@ def test_autonomous_commentary_app_integration():
             "gemini": {"api_key": "dummy"},
             "commentary": {
                 "mode": "auto",
-                "barge_in": "scheduler",
                 "chain_hold_window": 0.05,
                 "max_chain_hold": 0.1,
             },

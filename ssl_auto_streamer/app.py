@@ -50,7 +50,7 @@ from ssl_auto_streamer.commentary import (
     SpeechRequest,
     SpeechScheduler,
 )
-from ssl_auto_streamer.event_detector import EventDetector, DetectedEvent
+from ssl_auto_streamer.event_detector import DetectedEvent, EventDetector, PASS_CLAIM_KEY
 from ssl_auto_streamer.ssl.tracker_client import TrackerClient
 from ssl_auto_streamer.ssl.gc_client import GCClient
 from ssl_auto_streamer.ssl.vision_client import VisionClient
@@ -259,11 +259,14 @@ class CommentaryApp:
         # Commentary settings
         self._analyst_threshold = commentary_cfg.get("analyst_silence_threshold", 3.0)
         self._writer_update_rate = commentary_cfg.get("writer_update_rate", 1.0)
-        self._barge_in_mode = commentary_cfg.get("barge_in", "auto")
+        for retired in ("barge_in", "interrupt_priority_threshold"):
+            if retired in commentary_cfg:
+                logger.warning(
+                    "commentary.%s は廃止されました（発話は常にスケジューラが制御します）。"
+                    "設定ファイルから削除してください",
+                    retired,
+                )
         self._commentary_mode = commentary_cfg.get("mode", "auto")
-        self._interrupt_priority_threshold = commentary_cfg.get(
-            "interrupt_priority_threshold", 3
-        )
         self._auto_start = bool(commentary_cfg.get("auto_start", False))
 
         # State
@@ -1111,6 +1114,7 @@ class CommentaryApp:
             metadata = dict(event.metadata)
             # スケジューラ用の内部キーは Gemini へのペイロードに載せない
             metadata.pop(REFEREE_PACKET_SEQ_KEY, None)
+            metadata.pop(PASS_CLAIM_KEY, None)
             for team_key_field, team_name_field in (
                 ("by_team", "by_team_name"),
                 ("team", "team_name"),
@@ -1148,6 +1152,13 @@ class CommentaryApp:
             return
 
         if not self._connected or not self._streaming:
+            return
+
+        # 蹴った時点で読みを喋り終えたパスは、通っても二重に実況しない。
+        # クールダウンを消費させないよう、スケジューラへ渡す前に落とす。
+        pass_claim = (event.metadata or {}).get(PASS_CLAIM_KEY)
+        if event.event_type == "PASS" and self._scheduler.has_narrated_pass(pass_claim):
+            logger.info("Skipping PASS (already narrated at kick)")
             return
 
         current_time = time.time()
@@ -1201,6 +1212,8 @@ class CommentaryApp:
             trigger="reflex",
             packet_seq=(event.metadata or {}).get(REFEREE_PACKET_SEQ_KEY),
             next_command=(event.metadata or {}).get("next_command"),
+            team=(event.metadata or {}).get("team"),
+            pass_claim=pass_claim,
         )
         self._fire_and_forget(self._scheduler.submit(speech_request))
 
@@ -1568,11 +1581,7 @@ class CommentaryApp:
         self._writer_update_rate = commentary_cfg.get(
             "writer_update_rate", self._writer_update_rate
         )
-        self._barge_in_mode = commentary_cfg.get("barge_in", self._barge_in_mode)
         self._commentary_mode = commentary_cfg.get("mode", self._commentary_mode)
-        self._interrupt_priority_threshold = commentary_cfg.get(
-            "interrupt_priority_threshold", self._interrupt_priority_threshold
-        )
         self._chain_hold_window = float(
             commentary_cfg.get("chain_hold_window", self._chain_hold_window)
         )
