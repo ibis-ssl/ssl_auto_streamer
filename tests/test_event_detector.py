@@ -266,3 +266,164 @@ def test_card_changes_generate_events():
     assert rc[0].metadata["red_cards"] == 1
 
 
+
+
+# ---------------------------------------------------------------- PASS_START
+#
+# パスは受け手が触れて初めて PASS になるので、実ログでは 0.15〜2.8 秒遅れていた。
+# PASS_START は蹴った瞬間に出て、その差を埋めるためのイベント。
+
+
+def _tracked_frame(timestamp, ball_pos, ball_vel, robots):
+    """robots: [(id, team, x, y)] / team は "blue" | "yellow"."""
+    frame = tracked_pb.TrackedFrame()
+    frame.timestamp = timestamp
+    ball = frame.balls.add()
+    ball.pos.x, ball.pos.y = ball_pos
+    ball.vel.x, ball.vel.y = ball_vel
+    for robot_id, team, x, y in robots:
+        r = frame.robots.add()
+        r.robot_id.id = robot_id
+        r.robot_id.team = 2 if team == "blue" else 1
+        r.pos.x, r.pos.y = x, y
+    return frame
+
+
+def _inplay_detector():
+    detector = EventDetector()
+    detector.update_from_referee(_referee(command=referee_pb.Referee.NORMAL_START))
+    return detector
+
+
+def _kick_toward_teammate(detector, *, opponent=None, start=10.0):
+    """蹴り手が持っている状態から蹴り出すまでの2フレームを流す。"""
+    robots = [(1, "blue", 0.0, 0.0), (2, "blue", 3.0, 0.0)]
+    if opponent is not None:
+        robots.append(opponent)
+    # 1フレーム目: 蹴り手がボールを保持（_recent_possessors に入る）
+    detector.update_from_tracker(
+        _tracked_frame(start, (0.05, 0.0), (0.0, 0.0), robots)
+    )
+    # 2フレーム目: 蹴り出し（速度が立ち上がり、蹴り手から離れていく）
+    return detector.update_from_tracker(
+        _tracked_frame(start + 0.02, (0.2, 0.0), (3.0, 0.0), robots)
+    )
+
+
+def test_pass_start_fires_at_kick_without_waiting_for_reception():
+    detector = _inplay_detector()
+
+    events = _kick_toward_teammate(detector)
+
+    kinds = [e.event_type for e in events]
+    assert "PASS_START" in kinds, "蹴った時点で実況を起こせていない"
+    assert "PASS" not in kinds, "受け手はまだ触れていないので PASS は早すぎる"
+
+    event = next(e for e in events if e.event_type == "PASS_START")
+    assert event.primary_robot == {"id": 1, "team": "blue"}
+    assert event.metadata["team"] == "blue"
+    assert event.metadata["contest"] == "TEAMMATE_CLEAR"
+
+
+def test_pass_start_reports_opponent_pressure_when_foe_arrives_first():
+    detector = _inplay_detector()
+
+    # 相手がパスコース上、味方より手前で待ち構えている
+    events = _kick_toward_teammate(detector, opponent=(5, "yellow", 1.2, 0.05))
+
+    event = next(e for e in events if e.event_type == "PASS_START")
+    assert event.metadata["contest"] in ("OPPONENT_FAVORED", "DUEL")
+
+
+def test_pass_start_position_points_where_the_ball_is_going():
+    detector = _inplay_detector()
+
+    events = _kick_toward_teammate(detector)
+
+    event = next(e for e in events if e.event_type == "PASS_START")
+    # 実況の位置表現は「ボールの現在地」ではなく「受け手のいる先」を指す
+    assert event.position[0] > 1.0
+
+
+def test_pass_start_is_suppressed_while_play_is_stopped():
+    detector = EventDetector()
+    detector.update_from_referee(
+        _referee(command=referee_pb.Referee.BALL_PLACEMENT_BLUE)
+    )
+
+    events = _kick_toward_teammate(detector)
+
+    assert [e.event_type for e in events] == [], (
+        "ボールプレイスメント中の運びをパスと実況してはいけない"
+    )
+
+
+def test_weak_nudge_is_not_reported_as_a_pass():
+    detector = _inplay_detector()
+    robots = [(1, "blue", 0.0, 0.0), (2, "blue", 3.0, 0.0)]
+    detector.update_from_tracker(
+        _tracked_frame(10.0, (0.05, 0.0), (0.0, 0.0), robots)
+    )
+
+    # 1.0 m/s は転がって 0.25 m で止まる小突き。パスではない。
+    events = detector.update_from_tracker(
+        _tracked_frame(10.02, (0.2, 0.0), (1.0, 0.0), robots)
+    )
+
+    assert "PASS_START" not in [e.event_type for e in events]
+
+
+def test_same_kick_does_not_fire_twice():
+    detector = _inplay_detector()
+    robots = [(1, "blue", 0.0, 0.0), (2, "blue", 3.0, 0.0)]
+    detector.update_from_tracker(
+        _tracked_frame(10.0, (0.05, 0.0), (0.0, 0.0), robots)
+    )
+    first = detector.update_from_tracker(
+        _tracked_frame(10.02, (0.2, 0.0), (3.0, 0.0), robots)
+    )
+    # 加速が続いているように見えるフレームが後続しても、キックは1回。
+    second = detector.update_from_tracker(
+        _tracked_frame(10.04, (0.3, 0.0), (4.0, 0.0), robots)
+    )
+
+    assert "PASS_START" in [e.event_type for e in first]
+    assert "PASS_START" not in [e.event_type for e in second]
+
+
+def test_confirming_pass_is_muted_when_the_read_came_true():
+    detector = _inplay_detector()
+    robots = [(1, "blue", 0.0, 0.0), (2, "blue", 3.0, 0.0)]
+    detector.update_from_tracker(
+        _tracked_frame(10.0, (0.05, 0.0), (0.0, 0.0), robots)
+    )
+    start = detector.update_from_tracker(
+        _tracked_frame(10.02, (0.2, 0.0), (3.0, 0.0), robots)
+    )
+    assert next(e for e in start if e.event_type == "PASS_START")
+
+    # ボールが味方に届き、PASS が確定する
+    arrived = detector.update_from_tracker(
+        _tracked_frame(11.0, (2.95, 0.0), (2.0, 0.0), robots)
+    )
+
+    confirming = next(e for e in arrived if e.event_type == "PASS")
+    assert confirming.metadata.get("log_only") is True, (
+        "蹴った時点で読み切った通りの結末は、もう一度喋る価値がない"
+    )
+
+
+def test_shot_and_pass_start_do_not_both_fire_for_one_kick():
+    detector = _inplay_detector()
+    robots = [(1, "blue", 0.0, 0.0), (2, "blue", 3.0, 0.0)]
+    detector.update_from_tracker(
+        _tracked_frame(10.0, (0.05, 0.0), (0.0, 0.0), robots)
+    )
+    # ゴールへ向かう速い蹴り出しは SHOT として扱う
+    events = detector.update_from_tracker(
+        _tracked_frame(10.02, (0.2, 0.0), (7.0, 0.0), robots)
+    )
+
+    kinds = [e.event_type for e in events]
+    assert "SHOT" in kinds
+    assert "PASS_START" not in kinds

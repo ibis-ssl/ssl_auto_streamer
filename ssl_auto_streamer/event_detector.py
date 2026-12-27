@@ -137,6 +137,60 @@ _SHOT_SPEED_THRESHOLD = 6.0       # m/s
 _PASS_SPEED_THRESHOLD = 1.0       # m/s
 _BALL_CONTACT_DIST = 0.15         # m
 
+# --- キック検知（PASS_START） ---------------------------------------------
+# PASS は「受け手がボールに触れた」ことで確定するので、_BALL_CONTACT_DIST まで
+# 詰まるのを待たねばならず、構造的に pass_distance / ball_speed だけ遅れる。
+# 実ログ計測では 0.15〜2.8 秒（中央値およそ 0.6〜1.0 秒）遅れていた。
+# そこで「蹴った瞬間」を別イベントとして拾い、到達前に読みを乗せる。
+#
+# 閾値は tests/data/real_cuts と sample_match の実ログから決めた:
+#   * 1.8 m/s 未満（＝転がって 0.8 m 未満で止まる）はパスではなく小突き。
+#     これを含めると、ドリブル中の微調整まで「パス」と言い始める。
+#   * 1.8 と 2.0 は同結果、2.5 まで上げると実際のパスを取りこぼした。
+_KICK_SPEED_MIN = 1.8             # m/s
+_KICK_SPEED_DELTA = 0.6           # m/s  1フレームでの立ち上がり幅
+_KICK_DEBOUNCE = 0.6              # s    同じキックを何度も拾わない
+# 蹴り手とみなせる保持の古さ。_recent_possessors の刈り込み窓と同じ値。
+_POSSESSOR_WINDOW = 0.5           # s
+
+# 読みを立てるための単純な物理モデル。実ログ実測値（転がり減速の中央値は
+# ログごとに 1.16〜2.71 m/s²、ロボット速度は p99=1.75 m/s・最大 3.08 m/s）。
+_BALL_DECEL = 2.0                 # m/s²
+_ROBOT_REACH_SPEED = 2.0          # m/s
+_ROBOT_REACTION = 0.10            # s    指令が効き始めるまでの遅れ
+_PREDICT_STEP = 0.05              # s    経路サンプリング間隔
+_PREDICT_HORIZON = 3.0            # s
+
+# 到達がこれより早いと「この先」ではなく、いま目の前の競り合い。
+_DUEL_ARRIVAL_TIME = 0.3          # s
+# 「味方が前で待てている」と言い切るには、相手より明確に早い必要がある。
+# 外すと恥ずかしい主張なので、相手優位を言うときより大きな差を求める。
+_MATE_CLEAR_MARGIN = 0.5          # s
+_FOE_CLEAR_MARGIN = 0.3           # s
+
+# 受け手の読みが有効になる時間。これを過ぎたら確定 PASS を黙らせない。
+_PASS_START_VALID_SEC = 4.0
+
+# ボールが生きている審判コマンド。停止中やボールプレイスメント中の移動を
+# 「パス」と実況しないための門番（実ログでは配置中の運びを拾ってしまっていた）。
+_INPLAY_COMMANDS = {2, 3, 8, 9, 10, 11}
+
+# 受け手争いの分類。metadata["contest"] としてそのまま渡す。
+CONTEST_TEAMMATE_CLEAR = "TEAMMATE_CLEAR"
+CONTEST_CONTESTED = "CONTESTED"
+CONTEST_OPPONENT_FAVORED = "OPPONENT_FAVORED"
+CONTEST_DUEL = "DUEL"
+CONTEST_NO_TARGET = "NO_TARGET"
+
+# 実況が言ってよい粒度の説明。機体番号や座標には踏み込まない。
+_CONTEST_DESCRIPTIONS = {
+    CONTEST_TEAMMATE_CLEAR: "パスの先で味方が相手より先に触れそう",
+    CONTEST_CONTESTED: "パスの先で味方と相手がほぼ同時に到達しそう",
+    CONTEST_OPPONENT_FAVORED: "パスの先で相手のほうが先に触れそう",
+    CONTEST_DUEL: "蹴り出した直後の至近距離での競り合い",
+    CONTEST_NO_TARGET: "誰も追いつけない蹴り出し",
+}
+
 
 class EventDetector:
     """
@@ -169,6 +223,9 @@ class EventDetector:
         self._last_shot_time: float = 0.0
         self._last_ball_pos: Tuple[float, float] = (0.0, 0.0)
         self._blue_team_on_positive_half: Optional[bool] = None
+        self._last_kick_time: Optional[float] = None
+        # 直前に出した PASS_START の読み。確定 PASS を二重実況しないために持つ。
+        self._pass_start_claim: Optional[Dict[str, Any]] = None
 
     def reset(self) -> None:
         """Reset all detector internal state for a new match or replay."""
@@ -192,6 +249,8 @@ class EventDetector:
         self._last_shot_time = 0.0
         self._last_ball_pos = (0.0, 0.0)
         self._blue_team_on_positive_half = None
+        self._last_kick_time = None
+        self._pass_start_claim = None
 
     def update_from_referee(self, referee: Any) -> List[DetectedEvent]:
         """Detect events from Referee protobuf message."""
@@ -332,7 +391,7 @@ class EventDetector:
         if current_possessor is not None:
             self._recent_possessors.append((now, current_possessor))
             self._recent_possessors = [
-                (t, p) for t, p in self._recent_possessors if now - t <= 0.5
+                (t, p) for t, p in self._recent_possessors if now - t <= _POSSESSOR_WINDOW
             ]
 
         # Pass detection (same team, new robot near ball, ball moving)
@@ -343,16 +402,25 @@ class EventDetector:
             and current_possessor["id"] != self._prev_possessor["id"]
             and ball_speed > _PASS_SPEED_THRESHOLD
         ):
-            events.append(
-                DetectedEvent(
-                    event_type="PASS",
-                    position=ball_pos,
-                    ball_speed=ball_speed,
-                    confidence=0.6,
-                    primary_robot=self._prev_possessor,
-                    secondary_robot=current_possessor,
-                )
+            pass_event = DetectedEvent(
+                event_type="PASS",
+                position=ball_pos,
+                ball_speed=ball_speed,
+                confidence=0.6,
+                primary_robot=self._prev_possessor,
+                secondary_robot=current_possessor,
             )
+            # 蹴った時点で「味方が受ける」と読んで実況済みなら、通った事実は
+            # もうニュースではない。記録だけ残して二重に喋らせない。
+            if self._pass_start_claim_covers(current_possessor, now):
+                pass_event.metadata["log_only"] = True
+                pass_event.metadata["covered_by"] = "PASS_START"
+            self._pass_start_claim = None
+            events.append(pass_event)
+
+        # キック検知。パスは「通ってから」では遅いので、蹴った瞬間に読みを立てる。
+        # シュートと同じ蹴り出しなので、先にここで1回だけ拾って振り分ける。
+        kicker = self._detect_kick(frame, ball_pos, ball_speed, now)
 
         # Shot detection (fast ball toward goal)
         if (
@@ -377,6 +445,13 @@ class EventDetector:
                 self._shot_start_time = now
                 self._last_shot_speed = ball_speed
                 self._last_shot_time = now
+                # 同じ蹴り出しを SHOT と PASS_START の両方で喋らせない。
+                kicker = None
+
+        if kicker is not None:
+            pass_start = self._build_pass_start(frame, ball_pos, ball.vel, ball_speed, kicker, now)
+            if pass_start is not None:
+                events.append(pass_start)
 
         # Reset shot flag when ball slows down
         if ball_speed < 1.0 and self._shot_in_progress:
@@ -413,6 +488,218 @@ class EventDetector:
         return events
 
     # ========== Helpers ==========
+
+    # ---------- キックの瞬間を捉える（PASS_START） ----------
+
+    def _detect_kick(
+        self,
+        frame: Any,
+        ball_pos: Tuple[float, float],
+        ball_speed: float,
+        now: float,
+    ) -> Optional[Dict]:
+        """ボールが蹴り出された瞬間なら、蹴った機体を返す。
+
+        「速い」だけでは足りない。転がり続けているボールも速いので、
+        速度の立ち上がりと、直前に触っていた機体から離れていく向きを見る。
+        """
+        if self._last_gc_command not in _INPLAY_COMMANDS:
+            return None
+        if ball_speed < _KICK_SPEED_MIN:
+            return None
+        if ball_speed - self._prev_ball_speed < _KICK_SPEED_DELTA:
+            return None
+        if (
+            self._last_kick_time is not None
+            and now - self._last_kick_time < _KICK_DEBOUNCE
+        ):
+            return None
+
+        # 蹴り手は「直前まで持っていた機体」。_prev_possessor は一度入ると消えないので
+        # 何分も前の値が残りうる。_recent_possessors も、ボールが誰の手も離れている間は
+        # 刈り込みが走らず最後の1件が残り続けるため、ここで明示的に古さを見る。
+        # 古い保持者に蹴りを帰属させると、チームごと取り違えて「味方」「相手」が反転する。
+        if not self._recent_possessors:
+            return None
+        possessed_at, kicker = self._recent_possessors[-1]
+        if now - possessed_at > _POSSESSOR_WINDOW:
+            return None
+
+        holder = self._find_robot(frame, kicker["id"], kicker["team"])
+        if holder is not None:
+            # ボールが蹴り手へ向かっているなら、それは受けた側の動き。
+            away_x = ball_pos[0] - holder[0]
+            away_y = ball_pos[1] - holder[1]
+            ball = frame.balls[0]
+            if away_x * ball.vel.x + away_y * ball.vel.y < 0:
+                return None
+
+        self._last_kick_time = now
+        return kicker
+
+    def _build_pass_start(
+        self,
+        frame: Any,
+        ball_pos: Tuple[float, float],
+        ball_vel: Any,
+        ball_speed: float,
+        kicker: Dict,
+        now: float,
+    ) -> Optional[DetectedEvent]:
+        """蹴られた直後のボールについて、この先どうなるかの読みを組み立てる。"""
+        prediction = self._predict_reception(frame, ball_pos, ball_vel, ball_speed, kicker)
+        if prediction is None:
+            return None
+
+        contest = prediction["contest"]
+        if contest == CONTEST_NO_TARGET:
+            # 誰も追いつけない蹴り出しはパスではなくクリア。読みを語ることがない。
+            self._pass_start_claim = None
+            return None
+
+        metadata: Dict[str, Any] = {
+            "team": kicker["team"],
+            "contest": contest,
+            "contest_desc": _CONTEST_DESCRIPTIONS[contest],
+            "speed_mps": round(ball_speed, 2),
+            # 到達までの猶予。数値そのものは実況で読ませない前提の内部値。
+            "internal_arrival": {
+                "note": "内部参照専用（音声化禁止）",
+                "teammate_sec": prediction["mate_arrival"],
+                "opponent_sec": prediction["foe_arrival"],
+            },
+        }
+
+        self._pass_start_claim = {
+            "team": kicker["team"],
+            "contest": contest,
+            "expires": now + _PASS_START_VALID_SEC,
+        }
+
+        return DetectedEvent(
+            event_type="PASS_START",
+            # 位置は「ボールが向かう先」。app 側がここから自陣・敵陣の言い方を作る。
+            position=prediction["receive_point"],
+            ball_speed=ball_speed,
+            confidence=0.55,
+            primary_robot=kicker,
+            metadata=metadata,
+        )
+
+    def _predict_reception(
+        self,
+        frame: Any,
+        ball_pos: Tuple[float, float],
+        ball_vel: Any,
+        ball_speed: float,
+        kicker: Dict,
+    ) -> Optional[Dict[str, Any]]:
+        """ボールの進路に誰が最初に追いつけるかを、到達時間で見積もる。
+
+        機体を特定しても実況では番号を言わないので、返すのは「どちらのチームが
+        先に触れそうか」と、その差がどれくらい明確かだけにする。
+        """
+        if ball_speed < 1e-6:
+            return None
+        ux, uy = ball_vel.x / ball_speed, ball_vel.y / ball_speed
+        travel_distance = ball_speed * ball_speed / (2.0 * _BALL_DECEL)
+        t_max = min(ball_speed / _BALL_DECEL, _PREDICT_HORIZON)
+
+        robots = [
+            (r.robot_id.id, "blue" if r.robot_id.team == 2 else "yellow", r.pos.x, r.pos.y)
+            for r in frame.robots
+            if not (self._has_proto_field(r, "visibility") and r.visibility < 0.5)
+        ]
+
+        arrivals: Dict[Tuple[str, int], Tuple[float, Tuple[float, float]]] = {}
+        steps = int(t_max / _PREDICT_STEP) + 1
+        for step in range(steps):
+            t = step * _PREDICT_STEP
+            travelled = ball_speed * t - 0.5 * _BALL_DECEL * t * t
+            bx, by = ball_pos[0] + ux * travelled, ball_pos[1] + uy * travelled
+            for rid, team, rx, ry in robots:
+                key = (team, rid)
+                if key in arrivals:
+                    continue
+                gap = math.hypot(rx - bx, ry - by) - _BALL_CONTACT_DIST
+                if gap <= 0.0 or gap / _ROBOT_REACH_SPEED + _ROBOT_REACTION <= t:
+                    arrivals[key] = (t, (bx, by))
+
+        kicker_key = (kicker["team"], kicker["id"])
+        mate = min(
+            (
+                v
+                for k, v in arrivals.items()
+                if k[0] == kicker["team"] and k != kicker_key
+            ),
+            key=lambda v: v[0],
+            default=None,
+        )
+        foe = min(
+            (v for k, v in arrivals.items() if k[0] != kicker["team"]),
+            key=lambda v: v[0],
+            default=None,
+        )
+
+        contest, receive_point = self._classify_contest(mate, foe)
+        if receive_point is None:
+            receive_point = (
+                ball_pos[0] + ux * travel_distance,
+                ball_pos[1] + uy * travel_distance,
+            )
+
+        return {
+            "contest": contest,
+            "receive_point": receive_point,
+            "travel_distance": travel_distance,
+            "mate_arrival": round(mate[0], 2) if mate else None,
+            "foe_arrival": round(foe[0], 2) if foe else None,
+        }
+
+    @staticmethod
+    def _classify_contest(
+        mate: Optional[Tuple[float, Tuple[float, float]]],
+        foe: Optional[Tuple[float, Tuple[float, float]]],
+    ) -> Tuple[str, Optional[Tuple[float, float]]]:
+        """味方と相手、どちらがボールに追いつきそうかを言葉の粒度まで落とす。"""
+        if mate is None and foe is None:
+            return CONTEST_NO_TARGET, None
+
+        first = min(x for x in (mate, foe) if x is not None)
+        if first[0] < _DUEL_ARRIVAL_TIME:
+            # 「この先」ではなく、いま足元で競っている。
+            return CONTEST_DUEL, first[1]
+        if foe is None:
+            return CONTEST_TEAMMATE_CLEAR, mate[1]
+        if mate is None:
+            return CONTEST_OPPONENT_FAVORED, foe[1]
+        if mate[0] + _MATE_CLEAR_MARGIN <= foe[0]:
+            return CONTEST_TEAMMATE_CLEAR, mate[1]
+        if foe[0] + _FOE_CLEAR_MARGIN <= mate[0]:
+            return CONTEST_OPPONENT_FAVORED, foe[1]
+        return CONTEST_CONTESTED, mate[1]
+
+    def _pass_start_claim_covers(self, receiver: Dict, now: float) -> bool:
+        """この受け手は、直前の PASS_START で読み切った通りの結末か。"""
+        claim = self._pass_start_claim
+        if claim is None or now > claim["expires"]:
+            return False
+        if claim["team"] != receiver["team"]:
+            return False
+        # 「味方が受ける」と読んだ通りになった場合だけ黙らせる。競り合いや
+        # 相手優位と読んだのに通ったなら、それは伝える価値のある結末。
+        return claim["contest"] == CONTEST_TEAMMATE_CLEAR
+
+    @staticmethod
+    def _find_robot(
+        frame: Any, robot_id: int, team: str
+    ) -> Optional[Tuple[float, float]]:
+        team_id = 2 if team == "blue" else 1
+        for robot in frame.robots:
+            if robot.robot_id.team == team_id and robot.robot_id.id == robot_id:
+                return (robot.pos.x, robot.pos.y)
+        return None
+
 
     def _gc_event_id(self, ge: Any, index: int) -> str:
         """Generate a unique ID for a GC game event to avoid duplicates."""

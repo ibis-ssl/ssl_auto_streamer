@@ -268,3 +268,49 @@ def test_scenario_8_tactical_foul_and_card() -> None:
     # Check cards
     cards_fouls = writer.get_team_cards_and_fouls_data()
     assert cards_fouls["blue"]["yellow_cards"] == 1
+
+
+def test_scenario_3_pass_start_leads_the_confirming_pass() -> None:
+    """パスは蹴った瞬間に実況を起こし、通ってからでは遅い。
+
+    PASS は受け手が _BALL_CONTACT_DIST まで詰めて初めて出るので、構造的に
+    pass_distance / ball_speed だけ遅れる。PASS_START がその手前で出ていること、
+    そして読み通りに通ったパスを二重に喋らないことを確かめる。
+    """
+    log_path = SCENARIOS_DIR / "scenario_3_pass_chain.log.gz"
+    writer, detector, events, counts = _replay_scenario(log_path)
+
+    assert counts.get("PASS_START", 0) >= 2, "蹴った時点のイベントが出ていない"
+
+    order = [e.event_type for e in events if e.event_type in ("PASS_START", "PASS")]
+    assert order[:4] == ["PASS_START", "PASS", "PASS_START", "PASS"], (
+        f"読みが確定より先に出ていない: {order}"
+    )
+
+    starts = [e for e in events if e.event_type == "PASS_START"]
+    assert all(e.metadata["team"] == "blue" for e in starts)
+    assert all(e.metadata["contest"] == "TEAMMATE_CLEAR" for e in starts)
+    # 機体番号と座標は実況に出せないので、語れる粒度だけを持たせる。
+    assert all("contest_desc" in e.metadata for e in starts)
+
+    # 読み通りに通ったパスは、もう一度喋る価値がない。
+    confirmations = [e for e in events if e.event_type == "PASS"]
+    assert all(e.metadata.get("log_only") is True for e in confirmations)
+
+
+def test_ball_placement_carry_is_not_reported_as_a_pass() -> None:
+    """ボールプレイスメント中の運びをパスと実況してはいけない。
+
+    実ログ real_foul_placement_card には配置中の 3.0 m/s の蹴り出しがあり、
+    審判コマンドで門番しないとこれを「パス」として拾ってしまう。
+    """
+    log_path = Path(__file__).parent / "data" / "real_cuts" / "real_foul_placement_card.log.gz"
+    writer, detector, events, counts = _replay_scenario(log_path)
+
+    placement_starts = [
+        e
+        for e in events
+        if e.event_type == "PASS_START"
+        and e.metadata.get("team") == "blue"
+    ]
+    assert placement_starts == [], "配置中の運びをパスと誤認している"
