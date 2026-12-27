@@ -66,7 +66,7 @@ SETPLAY_CHAIN: Dict[str, Set[str]] = {
 
 # 一過性のイベント。待たされて鮮度が落ちたら、遅れて喋るより黙るほうがよい。
 TRANSIENT_EVENTS: Set[str] = {
-    "PASS", "SHOT", "FAST_SHOT", "COLLISION", "INTERCEPTION", "SAVE",
+    "PASS", "PASS_START", "SHOT", "FAST_SHOT", "COLLISION", "INTERCEPTION", "SAVE",
 }
 
 # 状態を表すイベント。状態は今も続いているので、遅れて触れても嘘にならない。
@@ -79,6 +79,14 @@ STATE_EVENTS: Set[str] = {
 
 # 一過性イベントをこの秒数以上待たせたら、実況せずに捨てる。
 DEFAULT_TRANSIENT_TTL = 3.0
+
+# 種別ごとの鮮度。既定より短くしたいものだけ書く。
+# PASS_START は「この先こうなりそう」という予測なので、時間が経つと
+# 遅れるだけでなく嘘になる（もう結果が出ている）。実ログではパスが通るまで
+# 0.15〜1.5秒だったので、それを超えて待たせるくらいなら黙らせる。
+EVENT_TTL_OVERRIDES: Dict[str, float] = {
+    "PASS_START": 1.5,
+}
 
 # next_command で先に触れたステップを、この秒数だけ二重実況から守る。
 PRE_NARRATED_TTL = 10.0
@@ -127,6 +135,13 @@ class SpeechRequest:
     @property
     def is_transient(self) -> bool:
         return self.event_type in TRANSIENT_EVENTS and self.event_type not in STATE_EVENTS
+
+    def ttl(self, default_ttl: float) -> float:
+        """この要求の鮮度。種別ごとの上書きがあればそちらを使う。"""
+        return min(default_ttl, EVENT_TTL_OVERRIDES.get(self.event_type, default_ttl))
+
+    def is_stale(self, now: float, default_ttl: float) -> bool:
+        return self.is_transient and now - self.created_at > self.ttl(default_ttl)
 
 
 @dataclass
@@ -409,9 +424,7 @@ class SpeechScheduler:
 
         now = time.time()
         live = [
-            s
-            for s in self._pending_steps()
-            if not (s.is_transient and now - s.created_at > self._transient_ttl)
+            s for s in self._pending_steps() if not s.is_stale(now, self._transient_ttl)
         ]
         if len(live) < self._backlog_events:
             return None
@@ -509,7 +522,7 @@ class SpeechScheduler:
         fresh: List[SpeechRequest] = []
         for step in chain.steps:
             age = now - step.created_at
-            if step.is_transient and age > self._transient_ttl:
+            if step.is_stale(now, self._transient_ttl):
                 logger.info(
                     "Dropping stale %s (%.1fs old, would be narrated too late)",
                     step.event_type,

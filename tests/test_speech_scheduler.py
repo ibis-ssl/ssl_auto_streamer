@@ -826,3 +826,37 @@ def test_tracker_events_do_not_inherit_referee_packet_seq():
         assert REFEREE_PACKET_SEQ_KEY not in json.dumps(sent, ensure_ascii=False)
 
     asyncio.run(_test())
+
+
+@run
+async def test_pass_start_expires_sooner_than_other_transients():
+    """パスの読みは古くなると『遅い』ではなく『嘘』になるので、先に捨てる。
+
+    確定 PASS は起きた事実なので既定の鮮度で足りるが、PASS_START は
+    「この先こうなりそう」という予測。結果が出た後に喋らせてはいけない。
+    """
+    h = Harness()
+    # 既定 TTL は 3.0 秒。PASS_START だけ EVENT_TTL_OVERRIDES で 1.5 秒に縮む。
+    s = h.build(transient_ttl=3.0)
+    s.start()
+    h.speaking = True
+
+    await s.submit(make("PASS_START", priority=1))
+    await asyncio.sleep(1.8)  # PASS_START の TTL 超過、既定 TTL は未超過
+    h.speaking = False
+    await settle()
+    await s.stop()
+
+    assert h.turns == [], "結果の出たパス予測を遅れて実況してはいけない"
+    assert ("PASS_START", "stale") in h.dropped
+
+
+def test_pass_start_ttl_is_shorter_than_the_default():
+    from ssl_auto_streamer.commentary.speech_scheduler import (
+        DEFAULT_TRANSIENT_TTL,
+        EVENT_TTL_OVERRIDES,
+    )
+
+    assert EVENT_TTL_OVERRIDES["PASS_START"] < DEFAULT_TRANSIENT_TTL
+    assert make("PASS_START").ttl(DEFAULT_TRANSIENT_TTL) < DEFAULT_TRANSIENT_TTL
+    assert make("PASS").ttl(DEFAULT_TRANSIENT_TTL) == DEFAULT_TRANSIENT_TTL

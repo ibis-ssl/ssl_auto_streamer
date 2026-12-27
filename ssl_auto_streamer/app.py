@@ -342,6 +342,9 @@ class CommentaryApp:
             "BALL_OUT": 3.0,
             "SET_PLAY": 5.0,
             "PASS": 2.0,
+            # 蹴った瞬間に出るので、PASS より短くしないと連続したパスの
+            # 2本目以降が落ちる。落とすと「遅れて確定PASSだけ喋る」元の姿に戻る。
+            "PASS_START": 1.5,
             "HALT": 3.0,
             "STOP": 3.0,
             "INPLAY_START": 2.0,

@@ -23,6 +23,8 @@ const EVENT_LOG_LABELS = {
   GOAL: 'ゴール',
   SHOT: 'シュート',
   FAST_SHOT: '高速シュート',
+  PASS: 'パス（到達）',
+  PASS_START: 'パス（蹴った瞬間）',
   SAVE: 'セーブ',
   FOUL: 'ファール',
   COLLISION: '接触',
@@ -47,6 +49,14 @@ const EVENT_LOG_LABELS = {
   STOP: 'ストップ',
   TIMEOUT: 'タイムアウト',
   GAME_EVENT: 'GCイベント',
+};
+
+// PASS_START が立てた読み。ボールが着く前に出るので、外れることもある。
+const CONTEST_LABELS = {
+  TEAMMATE_CLEAR: '味方が先に届きそう',
+  CONTESTED: '競り合いになりそう',
+  OPPONENT_FAVORED: '相手が先に詰めそう',
+  DUEL: '至近距離の競り合い',
 };
 
 // ===== Init =====
@@ -677,6 +687,10 @@ function formatEventLogDetail(ev) {
   if (meta.target_position) {
     const p = meta.target_position;
     parts.push(`target(${Number(p.x).toFixed(2)}, ${Number(p.y).toFixed(2)})`);
+  }
+  // パスの読み（味方が先か、相手が詰めているか）。閾値調整の目視確認用。
+  if (meta.contest) {
+    parts.push(CONTEST_LABELS[meta.contest] || meta.contest);
   }
   if (parts.length === 0) return '';
   return `<span class="log-event-detail">${escapeHtml(parts.join(' / '))}</span>`;
