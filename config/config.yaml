@@ -22,11 +22,10 @@ commentary:
   writer_update_rate: 1
 gemini:
   api_key: ''  # 環境変数 GEMINI_API_KEY を使用
-  model: gemini-3.8-live
+  model: gemini-live-1
   output_transcription: true
   sample_rate: 24000
-  thinking_level: medium
-  thinking_model: gemini-3.8-live-extended-thinking
+  thinking_level: minimal
   visual_stream:
     enabled: true
     fps: 1.0

@@ -30,7 +30,6 @@ from ssl_auto_streamer.gemini import (
     GeminiLiveApiClient,
     FunctionHandler,
     AnalysisAgent,
-    ThinkingLevel,
     FieldVisualStreamer,
 )
 from ssl_auto_streamer.gemini.live_api_client import GeminiConfig
@@ -172,13 +171,12 @@ class CommentaryApp:
         api_key = gemini_cfg.get("api_key") or os.environ.get("GEMINI_API_KEY", "")
         gemini_config = GeminiConfig(
             api_key=api_key,
-            model=gemini_cfg.get("model", "gemini-3.8-live"),
+            model=gemini_cfg.get("model", ""),
             sample_rate=gemini_cfg.get("sample_rate", 24000),
             system_instruction=system_instruction,
             tools_config=tools_config,
-            thinking_level=gemini_cfg.get("thinking_level", "medium"),
+            thinking_level=gemini_cfg.get("thinking_level", "minimal"),
             output_transcription=gemini_cfg.get("output_transcription", True),
-            response_mode="audio",
         )
         self._gemini_client = GeminiLiveApiClient(gemini_config)
         self._gemini_client.set_audio_callback(self._on_audio_received)
@@ -212,10 +210,11 @@ class CommentaryApp:
             catchup_cooldown=self._catchup_cooldown,
         )
 
-        # Visual Streamer for Gemini 3.8 Live
+        # Visual Streamer for the Live Interactions API
         visual_cfg = gemini_cfg.get("visual_stream", {})
         self._visual_stream_enabled = visual_cfg.get("enabled", True)
-        self._visual_stream_fps = float(visual_cfg.get("fps", 1.0))
+        # 1 FPS を超えたフレームはサーバー側で黙って捨てられる
+        self._visual_stream_fps = min(1.0, float(visual_cfg.get("fps", 1.0)))
         self._visual_streamer = FieldVisualStreamer(
             self._writer,
             width=int(visual_cfg.get("width", 640)),
@@ -272,6 +271,8 @@ class CommentaryApp:
         # State
         self._connected = False
         self._streaming = False
+        # 開始と停止が重なって、接続の後始末が入れ違うのを防ぐ
+        self._stream_lock = asyncio.Lock()
         self._last_event_time: float = time.time()
         # ブラウザ側で音声が鳴り終わる予定時刻（client 出力モード用）
         self._client_playback_deadline: float = 0.0
@@ -291,8 +292,6 @@ class CommentaryApp:
         self._reconnect_attempts = 0
         self._max_reconnect_attempts = 10
         self._next_reconnect_time: float = 0.0
-        # gemini-3.1 audio sessions expire at 15 min; refresh 2 min early to avoid mid-match drops
-        self._session_refresh_threshold: float = 13 * 60
         self._running = False
         self._pending_tasks: set = set()
         self._last_callback_error_log: Dict[str, float] = {}
@@ -559,7 +558,7 @@ class CommentaryApp:
     def _clear_turn_guard(self) -> None:
         """応答待ちガードを解除する。
 
-        バージインの直後には、切り捨てた側のターンの interrupted / turnComplete が
+        バージインの直後には、切り捨てた側のターンの 割り込み・完了の通知が
         遅れて届く。まだ音声が返ってきていないなら、それは「今要求したターン」のもの
         ではないので解除しない。解除すると、鳴り出す前の発話をさらに潰してしまう。
         """
@@ -627,15 +626,21 @@ class CommentaryApp:
 
     async def start_streaming(self) -> bool:
         """Start commentary pipeline (connect Gemini, start audio)."""
+        async with self._stream_lock:
+            return await self._start_streaming()
+
+    async def _start_streaming(self) -> bool:
         if self._streaming:
             logger.info("Already streaming")
             return True
 
         logger.info("Starting streaming...")
-        success = await self._gemini_client.connect()
+        initial_context = self._build_initial_context()
+        success = await self._gemini_client.connect(initial_context=initial_context)
         if success:
             self._connected = True
             self._streaming = True
+            self._initial_context_sent = True
             self._ai_logger.log_session_start(
                 model=self._gemini_client._config.model,
                 voice=self._gemini_client._config.voice,
@@ -648,7 +653,7 @@ class CommentaryApp:
                 "Connected to Gemini API, audio output mode=%s",
                 self._audio_output_mode,
             )
-            await self._send_initial_context()
+            self._log_initial_context(initial_context)
             if self._writer.are_team_names_known():
                 blue_name, yellow_name = self._writer.get_team_names()
                 startup_dict = {
@@ -671,7 +676,6 @@ class CommentaryApp:
                 )
                 self._previous_turn_id = self._current_turn_id
                 self._current_turn_id = turn_id
-                await self._gemini_client.set_thinking_level(ThinkingLevel.MEDIUM)
                 self._mark_turn_requested()
                 await self._gemini_client.send_text(startup_msg)
         else:
@@ -681,6 +685,12 @@ class CommentaryApp:
 
     async def stop_streaming(self) -> None:
         """Stop commentary pipeline (disconnect Gemini, stop audio)."""
+        # 開始処理が接続を待っているなら、終わるのを待たずに打ち切る
+        self._gemini_client.abort_connect()
+        async with self._stream_lock:
+            await self._stop_streaming()
+
+    async def _stop_streaming(self) -> None:
         if not self._streaming:
             logger.info("Already stopped")
             return
@@ -689,13 +699,14 @@ class CommentaryApp:
         self._streaming = False
         self._connected = False
         self._initial_context_sent = False
+        # 再接続の途中でも止める必要があるので、接続状態によらず呼ぶ。
+        # スケジューラは送信の完了を待って止まるので、先に送信待ちを解く。
+        await self._gemini_client.disconnect()
         await self._scheduler.stop()
         self._writer.reset()
         self._event_detector.reset()
         self._reconnect_attempts = 0
         self._ai_logger.log_session_end(reason="stopped_by_user")
-        if self._gemini_client.is_connected():
-            await self._gemini_client.disconnect()
         self._stop_audio_output()
         logger.info("Streaming stopped")
 
@@ -1002,14 +1013,13 @@ class CommentaryApp:
         if self._replay_task and not self._replay_task.done():
             self._replay_task.cancel()
 
+        # スケジューラは送信の完了を待って止まるので、先に送信待ちを解く
+        await self._gemini_client.disconnect()
         await self._scheduler.stop()
 
         self._tracker_client.stop()
         self._gc_client.stop()
         self._vision_client.stop()
-
-        if self._connected:
-            await self._gemini_client.disconnect()
 
         self._stop_audio_output()
         await self._analysis_agent.close()
@@ -1262,23 +1272,13 @@ class CommentaryApp:
                             payload=json_payload,
                         )
                         self._current_turn_id = turn_id
-                        await self._gemini_client.set_thinking_level(ThinkingLevel.HIGH)
-                        if (
-                            self._visual_stream_enabled
-                            and self._visual_streamer.is_available
-                        ):
-                            frame_bytes = self._visual_streamer.render_frame_bytes()
-                            if frame_bytes:
-                                await self._gemini_client.send_image(
-                                    frame_bytes, mime_type="image/jpeg"
-                                )
                         self._mark_turn_requested()
                         await self._gemini_client.send_text(json_payload)
                         if self._web_server:
                             self._web_server.push_commentary("[アナリスト実況]")
 
     async def _visual_stream_loop(self) -> None:
-        """Periodic loop to stream 2D field visual frames to Gemini 3.8 Live."""
+        """Periodic loop to stream 2D field visual frames to Gemini."""
         while self._running:
             if (
                 not self._visual_stream_enabled
@@ -1304,7 +1304,11 @@ class CommentaryApp:
             await asyncio.sleep(interval)
 
     async def _reconnect_loop(self) -> None:
-        """Periodic reconnection loop."""
+        """セッションを失ったときに、新しいセッションを作り直すループ。
+
+        一時的な切断は GeminiLiveApiClient が同じセッションに復帰させるので、
+        ここに来るのは復帰できなかったときだけ。
+        """
         while self._running:
             await asyncio.sleep(5.0)
 
@@ -1317,13 +1321,6 @@ class CommentaryApp:
 
             if self._connected:
                 self._reconnect_attempts = 0
-                if self._gemini_client.session_age > self._session_refresh_threshold:
-                    logger.info(
-                        "Session approaching 15-min limit, refreshing connection..."
-                    )
-                    await self._gemini_client.disconnect()
-                    self._connected = False
-                    self._initial_context_sent = False
                 continue
 
             if self._reconnect_attempts >= self._max_reconnect_attempts:
@@ -1342,11 +1339,15 @@ class CommentaryApp:
                 f"Reconnect attempt {self._reconnect_attempts}/{self._max_reconnect_attempts}"
             )
 
-            success = await self._gemini_client.connect()
+            initial_context = self._build_initial_context()
+            success = await self._gemini_client.connect(initial_context=initial_context)
+            if not self._streaming:
+                # 接続を待っている間に停止された。後始末は stop_streaming が行う。
+                continue
             if success:
                 self._connected = True
                 self._reconnect_attempts = 0
-                self._initial_context_sent = False
+                self._initial_context_sent = True
                 self._ai_logger.log_session_start(
                     model=self._gemini_client._config.model,
                     voice=self._gemini_client._config.voice,
@@ -1358,13 +1359,13 @@ class CommentaryApp:
                     "Reconnected to Gemini API, audio output mode=%s",
                     self._audio_output_mode,
                 )
-                await self._send_initial_context()
+                self._log_initial_context(initial_context)
             else:
                 self._next_reconnect_time = time.time() + backoff
                 logger.warning(f"Reconnect failed, next attempt in {backoff:.0f}s")
 
     def _on_gemini_disconnected(self) -> None:
-        """Called by GeminiLiveApiClient when WebSocket closes."""
+        """Called by GeminiLiveApiClient when the session could not be resumed."""
         logger.warning("Gemini API disconnected")
         self._connected = False
         self._ai_logger.log_session_end(reason="disconnected")
@@ -1456,11 +1457,8 @@ class CommentaryApp:
         if self._web_server:
             self._web_server.push_turn_complete(self._current_turn_id)
 
-    async def _send_initial_context(self) -> None:
-        """Send SSL rules and team info as initial context."""
-        if self._initial_context_sent or not self._connected:
-            return
-
+    def _build_initial_context(self) -> str:
+        """Build SSL rules and team info as initial context."""
         blue_name, yellow_name = self._writer.get_team_names()
         context = generate_initial_context(
             ssl_rules=self._ssl_rules,
@@ -1472,19 +1470,28 @@ class CommentaryApp:
             tournament_context=self._tournament_context,
             robot_counts=self._writer.get_robot_count_summary(),
         )
-        logger.info("Sending initial context to Gemini")
-        payload = f"[SYSTEM CONTEXT]\n{context}"
+        return f"[SYSTEM CONTEXT]\n{context}"
+
+    def _log_initial_context(self, payload: str) -> None:
         self._ai_logger.start_turn(
             trigger_type="initial_context",
             priority=0,
             payload=payload,
         )
-        await self._gemini_client.set_thinking_level(ThinkingLevel.MINIMAL)
+        self._last_request_time = time.time()
+
+    async def _send_initial_context(self) -> None:
+        """接続中のセッションに、初期コンテキストを送り直す（リプレイの切り替え時など）。"""
+        if self._initial_context_sent or not self._connected:
+            return
+        self._initial_context_sent = True
+
+        logger.info("Sending initial context to Gemini")
+        payload = self._build_initial_context()
+        self._log_initial_context(payload)
         # これは前提知識であって実況の依頼ではない。発話を要求すると、
         # 直後に来る最初のイベント実況とぶつかって互いを潰し合う。
         await self._gemini_client.send_context(payload)
-        self._initial_context_sent = True
-        self._last_request_time = time.time()
 
     def _continues_open_chain(self, event_type: str) -> bool:
         """このイベントが、スケジューラが抱えている連鎖の続きかどうか。
@@ -1546,14 +1553,6 @@ class CommentaryApp:
         self._last_client_discarded_ms = discarded_ms
 
     async def _send_reflex(self, payload: str, priority: int) -> None:
-        level = ThinkingLevel.MINIMAL if priority == 0 else ThinkingLevel.LOW
-        await self._gemini_client.set_thinking_level(level)
-        if self._visual_stream_enabled and self._visual_streamer.is_available:
-            frame_bytes = self._visual_streamer.render_frame_bytes()
-            if frame_bytes:
-                await self._gemini_client.send_image(
-                    frame_bytes, mime_type="image/jpeg"
-                )
         await self._gemini_client.send_text(payload)
 
     def _fire_and_forget(self, coro: Any) -> None:
@@ -1662,9 +1661,7 @@ class CommentaryApp:
             priority=0,
             payload=update,
         )
-        await self._gemini_client.set_thinking_level(ThinkingLevel.MINIMAL)
-        # 発話を要求しない文脈更新として送る。turn_complete=False なので
-        # 実況中に届いても中断しない。
+        # 発話を要求しない文脈更新（mode=silent）なので、実況中に届いても中断しない。
         await self._gemini_client.send_context(f"[TEAM UPDATE]\n{update_json}")
 
     @staticmethod

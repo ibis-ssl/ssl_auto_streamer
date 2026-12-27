@@ -319,7 +319,7 @@ class WorldModelReader:
             )
 
         if autonomous:
-            # Gemini 3.8 Live 自律解説モード:
+            # Gemini Live 自律解説モード:
             # 固定テンプレートを強制せず、最新のゲーム状況を提示してAI自身に切り口を自律選択させる
             payload = {
                 "mode": "analyst",

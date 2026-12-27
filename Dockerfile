@@ -1,5 +1,5 @@
 # ===== Stage 1: Build =====
-FROM ghcr.io/astral-sh/uv:0.6-python3.10-bookworm-slim AS builder
+FROM ghcr.io/astral-sh/uv:0.6-python3.12-bookworm-slim AS builder
 
 WORKDIR /app
 
@@ -19,7 +19,7 @@ COPY README.md LICENSE ./
 RUN uv sync --frozen --no-dev
 
 # ===== Stage 2: Runtime =====
-FROM python:3.10-slim-bookworm
+FROM python:3.12-slim-bookworm
 
 WORKDIR /app
 

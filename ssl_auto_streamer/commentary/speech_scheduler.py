@@ -8,16 +8,16 @@
 
 ## 背景
 
-Gemini Live API は、生成中に client_content(turn_complete=True) や realtime_input を
-受け取ると、その場で生成中のターンをキャンセルする。モデル側に「今の文を言い終えてから
-次に移る」という選択肢はない。そのため、イベントを検知するたびに素直に送信していると、
+Live Interactions API は、発話中に input(mode="immediate") を受け取ると、その場で
+ターンを打ち切る。mode="queue" なら言い終わるまで待つが、溜まった要求を後から
+まとめたり捨てたりできず、実況が試合から遅れていく。そのため、イベントを検知するたびに素直に送信していると、
 SSL の定型セットプレー連鎖
     FOUL -> STOP -> BALL_PLACEMENT -> BALL_PLACEMENT_SUCCEEDED -> FREE_KICK
 のそれぞれが前の実況を殺してしまう。
 
 ## 方針
 
-client_content(turn_complete=False) は生成を起こさず、中断も発生させない。
+input(mode="silent") は生成を起こさず、中断も発生させない。
 これを使って役割を2つに分ける:
 
 * **文脈の投入** … イベント発生と同時に送る。中断しないので鮮度が落ちない。
@@ -301,7 +301,7 @@ class SpeechScheduler:
                 # 読みを喋る前に結果が出た。予測は捨てて、結果のほうを伝える。
                 self._discard_pending_pass_start(request.pass_claim)
 
-            # 文脈は常に即座に届ける。turn_complete=False なので中断は起きない。
+            # 文脈は常に即座に届ける。mode=silent なので中断は起きない。
             await self._push_context(request)
 
             if self._is_pre_narrated(request):

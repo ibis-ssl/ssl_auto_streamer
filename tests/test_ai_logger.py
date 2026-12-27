@@ -49,7 +49,7 @@ def test_ai_activity_logger_full_turn():
 
         # セッション開始
         ai_logger.log_session_start(
-            model="gemini-3.8-live",
+            model="gemini-live-1",
             voice="Aoede",
             sample_rate=24000,
             thinking_level="medium",

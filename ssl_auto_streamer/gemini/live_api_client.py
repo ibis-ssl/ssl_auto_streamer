@@ -4,92 +4,105 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT.
 
-"""Gemini Multimodal Live API Client for real-time audio commentary."""
+"""Gemini Live Interactions API client for real-time audio commentary.
+
+https://aistudio.google.com/docs/live-api/live-interactions
+
+実 API で確認した、文書に無い挙動（2026-12、gemini-live-1）:
+
+* 会話途中の ``input`` は ``mode`` で配送方法を選べる。``silent`` は発話も割り込みも
+  起こさず文脈だけを足し、``immediate`` は発話中のターンを切る。省略時はキューされる。
+* ``immediate`` が割り込みになるのは、相手のターンの音声が始まった後だけ。応答待ちの間に
+  送ると後ろに回され、前の応答を最後まで喋り終えるまで順番が来ない。
+* 割り込まれたターンの ``idle`` は届かない。届くのは ``output.interrupted`` だけ。
+"""
 
 import asyncio
 import base64
 import inspect
-import json
 import logging
 import os
 import time
 from dataclasses import dataclass, field
-from enum import Enum
-from typing import Callable, Optional, Dict, Any, List
+from typing import Any, Callable, Dict, List, Optional, Set
 
-try:
-    import websockets
-    from websockets.client import WebSocketClientProtocol
-
-    WEBSOCKETS_AVAILABLE = True
-except ImportError:
-    WEBSOCKETS_AVAILABLE = False
-    WebSocketClientProtocol = None
+from google import genai
 
 logger = logging.getLogger(__name__)
 
+API_VERSION = "v1beta"
+DEFAULT_LIVE_MODEL = "gemini-live-1"
 
-class ThinkingLevel(str, Enum):
-    """Gemini Live API のthinkingLevel設定値。"""
-
-    MINIMAL = "minimal"
-    LOW = "low"
-    MEDIUM = "medium"
-    HIGH = "high"
+# 接続確立（interaction.connected の受信）を待つ上限
+CONNECT_TIMEOUT = 15.0
+# 同じ interaction への再接続を試みる間隔。尽きたら新規セッションに切り替える。
+RESUME_DELAYS = (0.0, 0.5, 1.5, 3.0)
+# 再接続中の送信を待たせる上限
+SEND_READY_TIMEOUT = 20.0
+# 応答待ちのターンに割り込む要求を保留する上限
+HELD_TURN_TIMEOUT = 3.0
 
 
 def normalize_live_model_name(name: Optional[str]) -> str:
-    """Normalize user or config model strings to canonical Live API model names."""
-    if not name:
-        return "gemini-3.8-live"
+    """設定のモデル名を正規化する。旧 Live API 専用モデルは現行モデルに読み替える。"""
+    if not name or not name.strip():
+        return DEFAULT_LIVE_MODEL
     cleaned = name.strip().lower().replace(" ", "-")
-    if cleaned in ("gemini-3.8-flash-live", "gemini-3.8-flash-live-preview", "gemini-3.8-live-preview"):
-        return "gemini-3.8-live"
-    if "3.8" in cleaned and "thinking" in cleaned:
-        return "gemini-3.8-live-extended-thinking"
-    if "3.8" in cleaned and ("live" in cleaned or "flash" in cleaned):
-        return "gemini-3.8-live"
-    return name.strip()
+    if cleaned.startswith("gemini-3") and "live" in cleaned:
+        logger.warning(
+            "%s は Live Interactions API に対応していないため、%s を使用します",
+            name,
+            DEFAULT_LIVE_MODEL,
+        )
+        return DEFAULT_LIVE_MODEL
+    return cleaned
 
 
 @dataclass
 class GeminiConfig:
-    """Configuration for Gemini Live API."""
+    """Configuration for the Live Interactions API."""
 
     api_key: str = ""
-    model: str = "gemini-3.8-live"
+    model: str = DEFAULT_LIVE_MODEL
     sample_rate: int = 24000
     voice: str = "Aoede"
     system_instruction: str = ""
     tools_config: List[Dict[str, Any]] = field(default_factory=list)
-    thinking_level: str = "medium"  # minimal / low / medium / high
+    # minimal / low / medium / high。セッション作成時に固定され、途中では変えられない。
+    thinking_level: str = "minimal"
     output_transcription: bool = True
     language_code: str = "ja-JP"
-    response_mode: str = "text"  # "text" (local TTS) or "audio" (Gemini native)
+
+    def __post_init__(self) -> None:
+        self.model = normalize_live_model_name(self.model)
 
 
 class GeminiLiveApiClient:
-    """Client for Gemini Multimodal Live API."""
+    """Client for the Gemini Live Interactions API.
+
+    接続が切れても同じ interaction に自動でつなぎ直すので、``is_connected()`` は
+    「セッションが生きているか」を表す。復帰できなかったときだけ切断を通知する。
+    """
 
     def __init__(self, config: Optional[GeminiConfig] = None):
-        if not WEBSOCKETS_AVAILABLE:
-            raise ImportError(
-                "websockets package is required. Install with: pip install websockets"
-            )
-
         self._config = config or GeminiConfig()
         if not self._config.api_key:
             self._config.api_key = os.environ.get("GEMINI_API_KEY", "")
 
-        self._ws: Optional[WebSocketClientProtocol] = None
+        self._client: Any = None
+        self._session: Any = None
+        self._interaction_id: Optional[str] = None
         self._connected = False
-        self._is_generating = False
+        # 送信できる接続があるか（再接続中は落ちる）
+        self._ready = asyncio.Event()
+        self._run_task: Optional[asyncio.Task] = None
+        self._connect_task: Optional[asyncio.Task] = None
+        self._lifecycle_lock = asyncio.Lock()
+        self._running_tool_tasks: Set[asyncio.Task] = set()
+        self._reset_turn_state()
+
         self._audio_callback: Optional[Callable[[bytes], None]] = None
-        self._text_callback: Optional[Callable[[str], None]] = None
-        self._function_call_handler: Optional[
-            Callable[[str, Dict[str, Any]], Dict[str, Any]]
-        ] = None
-        self._receive_task: Optional[asyncio.Task] = None
+        self._function_call_handler: Optional[Callable[..., Any]] = None
         self._on_disconnect_callback: Optional[Callable[[], None]] = None
         self._turn_complete_callback: Optional[Callable[[], None]] = None
         self._on_interrupted_callback: Optional[Callable[[], None]] = None
@@ -101,14 +114,28 @@ class GeminiLiveApiClient:
         self._tool_call_end_callback: Optional[
             Callable[[str, str, Any, float, Optional[str]], None]
         ] = None
-        self._session_start_time: float = 0.0
-        self._running_tool_tasks: set = set()
 
-        self._ws_url = (
-            f"wss://generativelanguage.googleapis.com/ws/"
-            f"google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent"
-            f"?key={self._config.api_key}"
-        )
+    def _reset_turn_state(self) -> None:
+        self._is_generating = False
+        # 音声を渡し始めたが、まだ完了も中断も通知していないターンがあるか
+        self._turn_open = False
+        # 発話を要求して送信したが、まだ音声が始まっていないか
+        self._awaiting_output = False
+        # 切った側のターンの残りを捨てている最中か
+        self._discarding = False
+        # 今は送れない発話要求。最新の1件だけを残す。
+        self._held_turn: Optional[str] = None
+        self._held_turn_task: Optional[asyncio.Task] = None
+        self._reconnect_requested = False
+        self._transcript_sources: Dict[str, str] = {}
+
+    # ------------------------------------------------------------ コールバック
+
+    def set_audio_callback(self, callback: Callable[[bytes], None]) -> None:
+        self._audio_callback = callback
+
+    def set_function_call_handler(self, handler: Callable[..., Any]) -> None:
+        self._function_call_handler = handler
 
     def set_disconnect_callback(self, callback: Callable[[], None]) -> None:
         self._on_disconnect_callback = callback
@@ -133,127 +160,7 @@ class GeminiLiveApiClient:
         self._tool_call_start_callback = start_callback
         self._tool_call_end_callback = end_callback
 
-    @property
-    def session_age(self) -> float:
-        """Returns the number of seconds since the current session was established."""
-        if self._session_start_time == 0.0:
-            return 0.0
-        return time.time() - self._session_start_time
-
-    async def connect(self) -> bool:
-        """Establish WebSocket connection to Gemini API."""
-        if self._connected:
-            return True
-
-        if self._receive_task and not self._receive_task.done():
-            self._receive_task.cancel()
-            try:
-                await self._receive_task
-            except asyncio.CancelledError:
-                pass
-            self._receive_task = None
-
-        if self._ws:
-            try:
-                await self._ws.close()
-            except Exception:
-                pass
-            self._ws = None
-
-        if not self._config.api_key:
-            logger.error("GEMINI_API_KEY not set")
-            return False
-
-        try:
-            self._ws = await websockets.connect(self._ws_url)
-
-            canonical_model = normalize_live_model_name(self._config.model)
-
-            if self._config.response_mode == "audio":
-                generation_config: Dict[str, Any] = {
-                    "response_modalities": ["AUDIO"],
-                    "speech_config": {
-                        "voice_config": {
-                            "prebuilt_voice_config": {
-                                "voice_name": self._config.voice
-                            }
-                        }
-                    },
-                }
-                # thinkingLevel は extended-thinking または旧モデルのみ指定
-                if "extended-thinking" in canonical_model or ("3.8" not in canonical_model and self._config.thinking_level):
-                    generation_config["thinking_config"] = {
-                        "thinkingLevel": self._config.thinking_level,
-                    }
-            else:
-                generation_config = {
-                    "response_modalities": ["TEXT"],
-                }
-
-            setup_msg = {
-                "setup": {
-                    "model": f"models/{canonical_model}",
-                    "generation_config": generation_config,
-                    "system_instruction": {
-                        "parts": [{"text": self._config.system_instruction}]
-                    },
-                }
-            }
-
-            if self._config.output_transcription:
-                setup_msg["setup"]["output_audio_transcription"] = {
-                    "language_codes": [self._config.language_code]
-                }
-
-            if self._config.tools_config:
-                setup_msg["setup"]["tools"] = [
-                    {"function_declarations": self._config.tools_config}
-                ]
-
-            logger.debug(f"Setup message: {json.dumps(generation_config)}")
-            await self._ws.send(json.dumps(setup_msg))
-
-            response = await self._ws.recv()
-            response_data = json.loads(response)
-
-            if "setupComplete" in response_data:
-                self._connected = True
-                self._is_generating = False
-                self._session_start_time = time.time()
-                logger.info("Connected to Gemini Live API")
-                self._receive_task = asyncio.create_task(self._receive_loop())
-                return True
-            else:
-                logger.error(f"Setup failed: {response_data}")
-                return False
-
-        except Exception as e:
-            logger.error(f"Connection failed: {e}")
-            return False
-
-    async def disconnect(self) -> None:
-        """Close WebSocket connection."""
-        if self._receive_task:
-            self._receive_task.cancel()
-            try:
-                await self._receive_task
-            except asyncio.CancelledError:
-                pass
-            self._receive_task = None
-
-        for task in list(self._running_tool_tasks):
-            if not task.done():
-                task.cancel()
-        self._running_tool_tasks.clear()
-
-        if self._ws:
-            await self._ws.close()
-            self._ws = None
-
-        self._connected = False
-        self._is_generating = False
-        self._session_start_time = 0.0
-        logger.info("Disconnected from Gemini Live API")
+    # -------------------------------------------------------------------- 状態
 
     def is_connected(self) -> bool:
         return self._connected
@@ -263,303 +170,495 @@ class GeminiLiveApiClient:
         """Gemini が現在音声を生成中かどうか（バージイン判定用）。"""
         return self._is_generating
 
-    def set_audio_callback(self, callback: Callable[[bytes], None]) -> None:
-        self._audio_callback = callback
+    # ------------------------------------------------------------ 接続と再接続
 
-    def set_text_callback(self, callback: Callable[[str], None]) -> None:
-        self._text_callback = callback
+    def _create_sdk_client(self) -> Any:
+        # キーは必ず明示する。省略すると SDK は GOOGLE_API_KEY を優先する。
+        return genai.Client(
+            api_key=self._config.api_key, http_options={"api_version": API_VERSION}
+        )
 
-    def set_function_call_handler(
-        self, handler: Callable[..., Any]
-    ) -> None:
-        self._function_call_handler = handler
-
-    async def set_thinking_level(self, level: str) -> None:
-        """thinkingLevelを更新する。次回セッション接続時に反映される。"""
-        if level == self._config.thinking_level:
-            return
-        logger.info(f"thinkingLevel queued: {self._config.thinking_level} -> {level} (applies on next session)")
-        self._config.thinking_level = level
-
-    async def switch_model(self, model: str) -> None:
-        """Switch current or next session model."""
-        canonical = normalize_live_model_name(model)
-        if canonical == self._config.model:
-            return
-        logger.info(f"Model updated: {self._config.model} -> {canonical}")
-        self._config.model = canonical
-
-    async def send_audio(self, audio_b64: str) -> None:
-        """Send audio via realtime_input (PCM 16-bit mono 16000Hz + trailing silence, base64-encoded)."""
-        if not self._connected or not self._ws:
-            logger.warning("Not connected to Gemini API")
-            return
-
-        message = {
-            "realtime_input": {
-                "media_chunks": [{
-                    "mime_type": "audio/pcm;rate=16000",
-                    "data": audio_b64,
-                }]
-            }
+    def _build_create_params(self, initial_context: Optional[str]) -> Dict[str, Any]:
+        params: Dict[str, Any] = {
+            "model": self._config.model,
+            "store": False,  # Live Interactions の必須条件
+            "system_instruction": self._config.system_instruction,
+            "generation_config": {
+                "thinking_level": self._config.thinking_level,
+                "speech_config": [
+                    {
+                        "voice": self._config.voice,
+                        "language": self._config.language_code,
+                    }
+                ],
+                "audio_config": {
+                    "input_stream": "audio/pcm;rate=16000",
+                    "vad_mode": "auto",
+                },
+            },
+            "api_version": API_VERSION,
         }
+        if self._config.tools_config:
+            params["tools"] = [
+                {"type": "function", **decl} for decl in self._config.tools_config
+            ]
+        if initial_context:
+            params["input"] = initial_context
+            params["input_mode"] = "silent"
+        return params
 
-        try:
-            await self._ws.send(json.dumps(message))
-            logger.debug(f"[send_audio] {len(audio_b64)} chars (b64)")
-        except Exception as e:
-            logger.error(f"Failed to send audio: {e}")
-            self._connected = False
+    async def connect(self, initial_context: Optional[str] = None) -> bool:
+        """新しいセッションを作って接続する。
 
-    async def send_image(self, image_bytes: bytes, mime_type: str = "image/jpeg") -> None:
-        """Send real-time visual frame to Gemini Live API via realtime_input."""
-        if not self._connected or not self._ws:
-            logger.warning("Not connected to Gemini API")
-            return
-
-        image_b64 = base64.b64encode(image_bytes).decode("ascii")
-        message = {
-            "realtime_input": {
-                "media_chunks": [{
-                    "mime_type": mime_type,
-                    "data": image_b64,
-                }]
-            }
-        }
-
-        try:
-            await self._ws.send(json.dumps(message))
-            logger.debug(f"[send_image] {len(image_bytes)} bytes sent as {mime_type}")
-        except Exception as e:
-            logger.error(f"Failed to send image: {e}")
-            self._connected = False
-
-    async def _send_client_content(self, text: str, turn_complete: bool) -> None:
-        """Send text over the client_content channel.
-
-        client_content appends to the conversation without the interrupt semantics
-        of realtime_input. With turn_complete=False the model accumulates context
-        and does NOT start generating; with True it is asked to respond.
+        initial_context は発話を起こさない前提知識として、作成時に渡される。
+        途中で disconnect() されたら False を返す。
         """
-        if not self._connected or not self._ws:
-            logger.warning("Not connected to Gemini API")
-            return
+        async with self._lifecycle_lock:
+            if self._connected:
+                return True
+            if not self._config.api_key:
+                logger.error("GEMINI_API_KEY not set")
+                return False
+            task = asyncio.create_task(self._open_session(initial_context))
+            self._connect_task = task
+            try:
+                await asyncio.wait({task})
+            finally:
+                self._connect_task = None
+                task.cancel()  # 完了済みなら何も起きない
+            if task.cancelled():
+                await self._teardown()  # 作りかけのセッションをサーバーに残さない
+                return False
+            return task.result()
 
-        message = {
-            "client_content": {
-                "turns": [{"role": "user", "parts": [{"text": text}]}],
-                "turn_complete": turn_complete,
-            }
-        }
-
+    async def _open_session(self, initial_context: Optional[str]) -> bool:
+        await self._teardown()
         try:
-            await self._ws.send(json.dumps(message))
-            logger.debug(
-                f"[client_content turn_complete={turn_complete}] {text[:50]}..."
+            self._client = self._create_sdk_client()
+            interaction = await asyncio.wait_for(
+                self._client.aio.interactions.create(
+                    **self._build_create_params(initial_context)
+                ),
+                CONNECT_TIMEOUT,
             )
+            self._interaction_id = interaction.id
+            events = await self._attach()
         except Exception as e:
-            logger.error(f"Failed to send client_content: {e}")
+            logger.error("Connection failed: %s: %s", type(e).__name__, e)
+            await self._teardown()
+            return False
+
+        self._connected = True
+        self._run_task = asyncio.create_task(self._run(events))
+        logger.info("Connected to Gemini Live Interactions API (%s)", self._config.model)
+        return True
+
+    async def _attach(self) -> Any:
+        """現在の interaction に接続し、確立を確認してからイベント列を返す。"""
+        session = await self._client.aio.interactions.connect(
+            self._interaction_id, api_version=API_VERSION, timeout=CONNECT_TIMEOUT
+        )
+        try:
+            events = session.receive()
+            await asyncio.wait_for(self._wait_connected(events), CONNECT_TIMEOUT)
+        except BaseException:
+            await session.detach()
+            raise
+        self._session = session
+        self._reconnect_requested = False
+        self._ready.set()
+        return events
+
+    async def _wait_connected(self, events: Any) -> None:
+        async for event in events:
+            if event.event_type == "interaction.connected":
+                return
+            if event.event_type == "error":
+                raise ConnectionError(_describe_error(event))
+            self._handle_event(event)
+        raise ConnectionError("closed before interaction.connected")
+
+    async def _run(self, events: Any) -> None:
+        """受信を続け、接続が切れたら同じ interaction につなぎ直す。"""
+        while events is not None:
+            alive = await self._receive(events)
+            self._ready.clear()
+            session, self._session = self._session, None
+            if session is not None:
+                try:
+                    await session.detach()
+                except Exception as e:
+                    logger.debug("detach failed: %s", e)
+            if not alive:
+                self._interaction_id = None  # サーバー側で終わっているので取り消し不要
+            events = await self._resume() if alive else None
+            if events is not None and self._held_turn is not None:
+                if self._awaiting_output:
+                    self._hold_turn(self._held_turn)  # 猶予を数え直す
+                else:
+                    self._release_held_turn()
+
+        # 復帰に失敗しただけなら ID を残す。次の _teardown() がサーバー側を取り消す。
+        self._connected = False
+        self._cancel_held_turn()
+        self._reset_turn_state()
+        # 再接続待ちの送信を起こして、切断に気付かせる
+        self._ready.set()
+        if self._on_disconnect_callback:
+            self._on_disconnect_callback()
+
+    async def _receive(self, events: Any) -> bool:
+        """接続が終わるまで受信する。interaction がまだ生きていれば True。"""
+        try:
+            async for event in events:
+                if event.event_type in ("interaction.completed", "interaction.cancelled"):
+                    logger.warning("Interaction ended by server: %s", event.event_type)
+                    return False
+                try:
+                    self._handle_event(event)
+                except Exception:
+                    logger.exception("Failed to handle %s", event.event_type)
+                if self._reconnect_requested and not (
+                    self._is_generating or self._awaiting_output
+                ):
+                    return True
+        except Exception as e:
+            logger.warning("Live connection lost: %s: %s", type(e).__name__, e)
+        return True
+
+    async def _resume(self) -> Any:
+        # 途切れたターンの続きが来るとは限らない。来れば音声の受信で再び立つ。
+        # _awaiting_output は残す。切れる前に送った要求の応答が、復帰後に始まりうる。
+        self._is_generating = False
+        # 割り込みの通知は切断中に失われうる。待ち続けると新しいターンまで捨ててしまう。
+        self._discarding = False
+        for delay in RESUME_DELAYS:
+            await asyncio.sleep(delay)
+            try:
+                events = await self._attach()
+                logger.info("Resumed the same live interaction")
+                return events
+            except Exception as e:
+                logger.warning("Resume failed: %s: %s", type(e).__name__, e)
+        logger.error("Could not resume the live interaction")
+        return None
+
+    def abort_connect(self) -> None:
+        """進行中の connect() を打ち切る。connect() は False を返す。"""
+        if self._connect_task is not None:
+            self._connect_task.cancel()
+
+    async def disconnect(self) -> None:
+        """セッションを終了する。接続や再接続の途中でも止め、サーバー側にも残さない。"""
+        self.abort_connect()
+        async with self._lifecycle_lock:
             self._connected = False
+            await self._teardown()
+        logger.info("Disconnected from Gemini Live Interactions API")
+
+    async def _teardown(self) -> None:
+        self._cancel_held_turn()
+        tasks = [t for t in (self._run_task, *self._running_tool_tasks) if t]
+        self._run_task = None
+        self._running_tool_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+        session, self._session = self._session, None
+        client, self._client = self._client, None
+        interaction_id, self._interaction_id = self._interaction_id, None
+        # 再接続を待っている送信を起こして諦めさせてから、送信不可にする
+        self._ready.set()
+        self._ready.clear()
+        self._reset_turn_state()
+        try:
+            # detach だけでは、サーバー側に最大1時間残る
+            if session is None and client is not None and interaction_id:
+                session = await client.aio.interactions.connect(
+                    interaction_id, api_version=API_VERSION, timeout=5.0
+                )
+            if session is not None:
+                await asyncio.wait_for(session.cancel(), 5.0)
+        except Exception as e:
+            logger.debug("cancel failed: %s", e)
+        try:
+            if client is not None:
+                await client.aio.aclose()
+        except Exception as e:
+            logger.debug("client close failed: %s", e)
+
+    # -------------------------------------------------------------------- 送信
+
+    async def _send(self, event: Dict[str, Any], wait: bool = True) -> bool:
+        """イベントを送る。
+
+        wait なら、再接続中は復帰を待ち、送信中に切れたら一度だけ送り直す。
+        """
+        interaction_id = self._interaction_id
+        for _ in range(2 if wait else 1):
+            if not self._connected or not (wait or self._ready.is_set()):
+                break
+            try:
+                await asyncio.wait_for(self._ready.wait(), SEND_READY_TIMEOUT)
+            except asyncio.TimeoutError:
+                break
+            session = self._session
+            if session is None or self._interaction_id != interaction_id:
+                break  # 待っている間に別のセッションになった。前の試合の文脈を混ぜない。
+            try:
+                await session.send(event)
+                return True
+            except (TypeError, ValueError):
+                # JSON にできない値。接続の問題ではないので送り直さない。
+                logger.exception("Cannot serialize %s", event["event_type"])
+                return False
+            except Exception as e:
+                logger.warning(
+                    "Failed to send %s: %s: %s", event["event_type"], type(e).__name__, e
+                )
+                if self._session is session:
+                    self._ready.clear()
+        logger.warning("Could not deliver %s", event["event_type"])
+        return False
+
+    @staticmethod
+    def _input_event(text: str, mode: str) -> Dict[str, Any]:
+        return {
+            "event_type": "input",
+            "mode": mode,
+            "content": [{"type": "text", "text": text}],
+        }
 
     async def send_context(self, text: str) -> None:
-        """Append context without asking the model to speak (turn_complete=False)."""
-        await self._send_client_content(text, turn_complete=False)
+        """発話も割り込みも起こさずに、文脈だけを追加する。"""
+        await self._send(self._input_event(text, "silent"))
 
     async def send_turn(self, text: str) -> None:
-        """Append text and ask the model to respond (turn_complete=True)."""
-        await self._send_client_content(text, turn_complete=True)
-
-    async def send_text(self, text: str) -> None:
-        """Send text input to generate audio commentary.
-
-        Kept as the name used throughout the app. Routes through client_content
-        so it does not carry realtime_input's implicit barge-in.
-        """
-        await self.send_turn(text)
-
-    async def send_text_realtime(self, text: str) -> None:
-        """Send text over realtime_input, which interrupts any in-flight turn."""
-        if not self._connected or not self._ws:
+        """発話を要求する。発話中なら、そのターンを断ち切って置き換える。"""
+        if not self._connected:
             logger.warning("Not connected to Gemini API")
             return
-
-        message = {
-            "realtime_input": {
-                "text": text,
-            }
-        }
-
-        try:
-            await self._ws.send(json.dumps(message))
-            logger.debug(f"Sent text (realtime): {text[:50]}...")
-        except Exception as e:
-            logger.error(f"Failed to send text: {e}")
-            self._connected = False
-
-    async def _receive_loop(self) -> None:
-        """Background loop to receive audio data."""
-        if not self._ws:
+        if self._awaiting_output or not self._ready.is_set():
+            # 応答待ちの間に送っても割り込みにならず、前の応答の後ろに回されてしまう。
+            # 前の応答の音声が始まった瞬間に送って、そこで切る。
+            # 再接続中に来た要求も、古いものから順に喋らせず最新だけを残す。
+            self._hold_turn(text)
             return
+        await self._send_turn_now(text)
 
-        try:
-            async for message in self._ws:
-                try:
-                    data = json.loads(message)
-                    self._handle_response(data)
-                except json.JSONDecodeError:
-                    logger.warning("Received non-JSON message")
-        except websockets.exceptions.ConnectionClosed as e:
-            close_code = getattr(e.rcvd, "code", "unknown") if e.rcvd else "unknown"
-            close_reason = getattr(e.rcvd, "reason", "") if e.rcvd else ""
-            logger.info(f"WebSocket connection closed (code={close_code}, reason={close_reason!r})")
-            self._connected = False
-            if self._on_disconnect_callback:
-                self._on_disconnect_callback()
-        except Exception as e:
-            logger.error(f"Receive loop error: {e}")
-            self._connected = False
-            if self._on_disconnect_callback:
-                self._on_disconnect_callback()
+    async def send_text(self, text: str) -> None:
+        """テキストを渡して発話を要求する。"""
+        await self.send_turn(text)
 
-    def _handle_response(self, data: dict) -> None:
-        """Handle response from Gemini API."""
-        if "serverContent" in data:
-            server_content = data["serverContent"]
+    async def _send_turn_now(self, text: str) -> None:
+        self._begin_turn()
+        if await self._send(self._input_event(text, "immediate"), wait=False):
+            return
+        self._awaiting_output = False
+        self._discarding = False
+        if self._connected and self._held_turn is None:
+            # 送る瞬間に切れた。復帰したら送り直す。
+            self._hold_turn(text)
 
-            if "modelTurn" in server_content:
-                self._is_generating = True
-                model_turn = server_content["modelTurn"]
-                if "parts" in model_turn:
-                    for part in model_turn["parts"]:
-                        if "inlineData" in part:
-                            inline_data = part["inlineData"]
-                            if inline_data.get("mimeType", "").startswith("audio/"):
-                                audio_b64 = inline_data.get("data", "")
-                                if audio_b64 and self._audio_callback:
-                                    audio_bytes = base64.b64decode(audio_b64)
-                                    logger.debug(
-                                        f"Received audio: {len(audio_bytes)} bytes"
-                                    )
-                                    self._audio_callback(audio_bytes)
-                        if "text" in part:
-                            text = part["text"]
-                            is_thought = part.get("thought") is True or "thought" in part
-                            if is_thought:
-                                if text and self._thought_callback:
-                                    logger.debug(f"Received thought: {text!r}")
-                                    self._thought_callback(text)
-                            else:
-                                if text and self._text_callback:
-                                    logger.debug(f"Received text: {text!r}")
-                                    self._text_callback(text)
+    def _begin_turn(self) -> None:
+        # 切られる側の音声が、割り込みの通知まで届き続ける。新しいターンのものと
+        # 取り違えないように捨てる。
+        self._discarding = self._discarding or self._is_generating or self._turn_open
+        self._is_generating = False
+        self._awaiting_output = True
 
-            # 出力音声の文字起こし
-            if "outputTranscription" in server_content:
-                transcription = server_content["outputTranscription"]
-                text = transcription.get("text", "")
-                if text and self._transcription_callback:
-                    logger.debug(f"Transcription: {text}")
-                    self._transcription_callback(text)
+    def _hold_turn(self, text: str) -> None:
+        self._cancel_held_turn()
+        self._held_turn = text
+        self._held_turn_task = asyncio.create_task(self._release_held_turn_later())
 
-            if server_content.get("interrupted"):
-                logger.info("Model speech interrupted")
-                self._is_generating = False
-                if self._on_interrupted_callback:
-                    self._on_interrupted_callback()
+    async def _release_held_turn_later(self) -> None:
+        await asyncio.sleep(HELD_TURN_TIMEOUT)
+        self._held_turn_task = None
+        self._awaiting_output = False
+        self._release_held_turn()
 
-            if server_content.get("turnComplete"):
-                logger.debug("Turn complete")
-                self._is_generating = False
-                if self._turn_complete_callback:
-                    self._turn_complete_callback()
+    def _release_held_turn(self) -> bool:
+        """保留中の要求を送る。再接続中なら保留を続け、復帰時に送る。"""
+        text = self._held_turn
+        if text is None or not self._ready.is_set():
+            return False
+        self._cancel_held_turn()
+        # 送信タスクが動く前に届くイベントも、切られる側のものとして扱う
+        self._begin_turn()
+        self._spawn(self._send_turn_now(text))
+        return True
 
-        if "toolCall" in data:
-            tool_call = data["toolCall"]
-            function_calls = tool_call.get("functionCalls", [])
-            for fc in function_calls:
-                self._handle_function_call(fc)
+    def _cancel_held_turn(self) -> None:
+        self._held_turn = None
+        task, self._held_turn_task = self._held_turn_task, None
+        if task is not None:
+            task.cancel()
 
-    def _handle_function_call(self, fc: dict) -> None:
-        """Handle a single function call from Gemini."""
-        fc_id = fc.get("id", "")
-        fc_name = fc.get("name", "")
-        fc_args = fc.get("args", {})
+    async def send_audio(self, audio_b64: str) -> None:
+        """マイク音声を送る（PCM 16-bit mono 16kHz、base64）。"""
+        await self._send({"event_type": "input.audio.append", "data": audio_b64})
 
-        logger.info(f"Function call: {fc_name}({fc_args})")
+    async def send_image(self, image_bytes: bytes, mime_type: str = "image/jpeg") -> None:
+        """映像フレームを送る。1 FPS を超えた分はサーバーが黙って捨てる。"""
+        if not self._ready.is_set():
+            return  # 再接続中のフレームを後から送っても意味がない
+        await self._send(
+            {
+                "event_type": "input.video.append",
+                "mime_type": mime_type,
+                "data": base64.b64encode(image_bytes).decode("ascii"),
+            }
+        )
 
+    # -------------------------------------------------------------------- 受信
+
+    def _handle_event(self, event: Any) -> None:
+        kind = event.event_type
+
+        if kind == "output.audio.start":
+            self._on_output_started()
+        elif kind == "output.audio.append":
+            self._on_output_audio(event.data)
+        elif kind == "output.transcript.start":
+            self._transcript_sources[event.transcript_id] = event.source or "model"
+        elif kind == "output.transcript.delta":
+            self._on_transcript_delta(event)
+        elif kind == "output.transcript.stop":
+            self._transcript_sources.pop(event.transcript_id, None)
+        elif kind == "output.interrupted":
+            self._on_interrupted()
+        elif kind == "interaction.status_update":
+            if event.status == "idle":
+                self._on_idle()
+            elif event.status == "failed":
+                logger.error("Interaction failed")
+        elif kind == "function_call":
+            self._handle_function_call(
+                event.call_id or "", event.name or "", event.arguments or {}
+            )
+        elif kind == "step.delta":
+            self._on_step_delta(event)
+        elif kind == "interaction.requires_reconnection":
+            logger.info("Server requested reconnection")
+            self._reconnect_requested = True
+        elif kind == "error":
+            logger.error("Live API error: %s", _describe_error(event))
+
+    def _on_output_started(self) -> None:
+        # 新しい音声ストリームが始まった。切った側の残りはもう来ない。
+        self._discarding = False
+        self._awaiting_output = False
+        self._is_generating = True
+        self._release_held_turn()
+
+    def _on_output_audio(self, data: Optional[str]) -> None:
+        if self._discarding or not data:
+            return
+        # 再接続後は output.audio.start 無しで続きが届く
+        self._awaiting_output = False
+        self._is_generating = True
+        if self._release_held_turn():
+            return
+        self._turn_open = True
+        if self._audio_callback:
+            self._audio_callback(base64.b64decode(data))
+
+    def _on_transcript_delta(self, event: Any) -> None:
+        if self._discarding or not self._config.output_transcription:
+            return
+        # マイク入力の文字起こしと、まだ確定していない仮の結果は流さない
+        if self._transcript_sources.get(event.transcript_id, "model") != "model":
+            return
+        if event.transcription_type == "interim" or not event.text:
+            return
+        if self._transcription_callback:
+            self._transcription_callback(event.text)
+
+    def _on_interrupted(self) -> None:
+        logger.info("Model speech interrupted")
+        self._discarding = False
+        self._is_generating = False
+        self._turn_open = False
+        if self._on_interrupted_callback:
+            self._on_interrupted_callback()
+
+    def _on_idle(self) -> None:
+        if self._discarding:
+            # 割り込みより先に自然に終わっていた。次のターンはもう要求済みなので、
+            # ここで完了を通知すると、そちらが終わったことにされてしまう。
+            self._discarding = False
+            self._turn_open = False
+            return
+        self._is_generating = False
+        self._awaiting_output = False
+        if self._turn_open:
+            self._turn_open = False
+            if self._turn_complete_callback:
+                self._turn_complete_callback()
+        self._release_held_turn()
+
+    def _on_step_delta(self, event: Any) -> None:
+        delta = getattr(event, "delta", None)
+        if getattr(delta, "type", None) != "thought_summary":
+            return
+        text = getattr(getattr(delta, "content", None), "text", None)
+        if text and self._thought_callback:
+            self._thought_callback(text)
+
+    # ------------------------------------------------------ ファンクションコール
+
+    def _spawn(self, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        self._running_tool_tasks.add(task)
+        task.add_done_callback(self._running_tool_tasks.discard)
+
+    def _handle_function_call(
+        self, call_id: str, name: str, args: Dict[str, Any]
+    ) -> None:
+        logger.info(f"Function call: {name}({args})")
         if self._tool_call_start_callback:
             try:
-                self._tool_call_start_callback(fc_id, fc_name, fc_args)
+                self._tool_call_start_callback(call_id, name, args)
             except Exception as ex:
                 logger.warning(f"Error in tool_call_start_callback: {ex}")
-
-        if self._function_call_handler:
-            task = asyncio.create_task(self._execute_function_call(fc_id, fc_name, fc_args))
-            self._running_tool_tasks.add(task)
-            task.add_done_callback(self._running_tool_tasks.discard)
-        else:
-            logger.warning(f"No handler for function call: {fc_name}")
-            err_msg = "No function handler registered"
-            if self._tool_call_end_callback:
-                try:
-                    self._tool_call_end_callback(fc_id, fc_name, {"error": err_msg}, 0.0, err_msg)
-                except Exception as ex:
-                    logger.warning(f"Error in tool_call_end_callback: {ex}")
-            task = asyncio.create_task(
-                self._send_function_response(
-                    fc_id, fc_name, {"error": err_msg}
-                )
-            )
-            self._running_tool_tasks.add(task)
-            task.add_done_callback(self._running_tool_tasks.discard)
+        self._spawn(self._execute_function_call(call_id, name, args))
 
     async def _execute_function_call(
-        self, fc_id: str, fc_name: str, fc_args: Dict[str, Any]
+        self, call_id: str, name: str, args: Dict[str, Any]
     ) -> None:
         """非同期でファンクションコールを実行して結果を返送する。"""
         start_time = time.perf_counter()
-        result = None
         error_msg: Optional[str] = None
         try:
-            result = self._function_call_handler(fc_name, fc_args)
+            if self._function_call_handler is None:
+                raise RuntimeError("No function handler registered")
+            result = self._function_call_handler(name, args)
             if inspect.isawaitable(result):
                 result = await result
-            await self._send_function_response(fc_id, fc_name, result)
         except Exception as e:
             error_msg = str(e)
-            logger.error(f"Function call error: {fc_name} -> {e}")
+            logger.error(f"Function call error: {name} -> {e}")
             result = {"error": error_msg}
-            await self._send_function_response(fc_id, fc_name, result)
-        finally:
-            latency_ms = (time.perf_counter() - start_time) * 1000.0
-            if self._tool_call_end_callback:
-                try:
-                    self._tool_call_end_callback(
-                        fc_id, fc_name, result, latency_ms, error_msg
-                    )
-                except Exception as ex:
-                    logger.warning(f"Error in tool_call_end_callback: {ex}")
 
-    async def _send_function_response(
-        self, fc_id: str, fc_name: str, result: Dict[str, Any]
-    ) -> None:
-        """Send function response back to Gemini."""
-        if not self._connected or not self._ws:
-            return
-
-        response_msg = {
-            "tool_response": {
-                "function_responses": [
-                    {
-                        "id": fc_id,
-                        "name": fc_name,
-                        "response": result,
-                    }
-                ]
+        await self._send(
+            {
+                "event_type": "function_result",
+                "call_id": call_id,
+                "name": name,
+                "is_error": error_msg is not None,
+                "result": result,
             }
-        }
+        )
+        if self._tool_call_end_callback:
+            latency_ms = (time.perf_counter() - start_time) * 1000.0
+            try:
+                self._tool_call_end_callback(call_id, name, result, latency_ms, error_msg)
+            except Exception as ex:
+                logger.warning(f"Error in tool_call_end_callback: {ex}")
 
-        try:
-            await self._ws.send(json.dumps(response_msg))
-        except Exception as e:
-            logger.error(f"Failed to send function response: {e}")
+
+def _describe_error(event: Any) -> str:
+    error = getattr(event, "error", None)
+    return f"{getattr(error, 'code', None)}: {getattr(error, 'message', None)}"
