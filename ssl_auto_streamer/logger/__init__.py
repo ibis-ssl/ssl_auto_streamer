@@ -8,12 +8,10 @@
 
 from ssl_auto_streamer.logger.ai_logger import (
     AiActivityLogger,
-    TurnContext,
     estimate_played_text,
 )
 
 __all__ = [
     "AiActivityLogger",
-    "TurnContext",
     "estimate_played_text",
 ]

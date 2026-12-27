@@ -185,17 +185,6 @@
           </div>
         </div>
 
-        <!-- AI Reasoning -->
-        <div class="panel" id="thought-panel">
-          <div class="panel-header">
-            <span class="material-symbols-rounded header-icon thought-icon">psychology</span>
-            <span class="header-title">AI 思考プロセス (Reasoning)</span>
-          </div>
-          <div class="panel-body">
-            <div id="thought-text" class="thought-text"></div>
-          </div>
-        </div>
-
         <!-- Game State -->
         <div class="panel" id="game-state-panel">
           <div class="panel-header">
@@ -412,11 +401,6 @@
             <label class="form-label" for="cfg-catchup-cooldown">立て直しの最小間隔 (秒)</label>
             <input type="number" id="cfg-catchup-cooldown" min="0" step="0.5" placeholder="8.0" class="m3-input">
             <span class="form-helper">立て直しの連発を防ぎます。短すぎると立て直した実況まで自分で切ってしまいます</span>
-          </div>
-          <div class="form-group">
-            <label class="form-label" for="cfg-update-rate">状況更新レート (Hz)</label>
-            <input type="number" id="cfg-update-rate" step="0.5" placeholder="1.0" class="m3-input">
-            <span class="form-helper">AIモデルへの状態情報送信頻度</span>
           </div>
         </div>
       </div>

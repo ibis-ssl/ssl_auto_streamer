@@ -1,6 +1,7 @@
 .PHONY: proto install run clean replay play-log test test-log generate-test-data iterate
 
 SAMPLE_LOG ?= tests/data/sample_match.log.gz
+# play-log の送信速度（リプレイは等倍速固定）
 SPEED ?= 1.0
 
 proto:
@@ -16,7 +17,7 @@ run:
 	uv run ssl-auto-streamer
 
 replay:
-	uv run ssl-auto-streamer --replay-log $(SAMPLE_LOG) --replay-speed $(SPEED)
+	uv run ssl-auto-streamer --replay-log $(SAMPLE_LOG)
 
 play-log:
 	uv run ssl-log-player $(SAMPLE_LOG) --speed $(SPEED)

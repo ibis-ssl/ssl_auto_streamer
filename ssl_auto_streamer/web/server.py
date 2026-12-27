@@ -45,14 +45,15 @@ class WebServer:
         host: str,
         port: int,
         writer: Any,  # WorldModelWriter
-        gemini_client: Any,  # GeminiLiveApiClient
         config: Dict[str, Any],
         config_dir: Path,
+        get_session_status: Optional[Callable[[], Dict[str, Any]]] = None,
+        operator: Optional[Any] = None,  # operator_text / mic_start / mic_append / mic_end
+        on_audio_discarded: Optional[Callable[[Optional[str], float], None]] = None,
         on_config_update: Optional[Callable[[Dict[str, Any]], None]] = None,
         get_team_names: Optional[Callable[[], tuple]] = None,
         on_start_streaming: Optional[Callable[[], None]] = None,
         on_stop_streaming: Optional[Callable[[], None]] = None,
-        get_streaming: Optional[Callable[[], bool]] = None,
         get_audio_output_mode: Optional[Callable[[], str]] = None,
         on_switch_port: Optional[Callable[[str, int], bool]] = None,
         get_port_status: Optional[Callable[[], Dict[str, Any]]] = None,
@@ -67,14 +68,14 @@ class WebServer:
         self._host = host
         self._port = port
         self._writer = writer
-        self._gemini_client = gemini_client
+        self._get_session_status = get_session_status
+        self._operator = operator
         self._config = config
         self._config_dir = config_dir
         self._on_config_update = on_config_update
         self._get_team_names = get_team_names
         self._on_start_streaming = on_start_streaming
         self._on_stop_streaming = on_stop_streaming
-        self._get_streaming = get_streaming
         self._get_audio_output_mode = get_audio_output_mode
         self._on_switch_port = on_switch_port
         self._get_port_status = get_port_status
@@ -88,9 +89,10 @@ class WebServer:
 
         self._ws_clients: Set[web.WebSocketResponse] = set()
         self._audio_output_clients: Set[web.WebSocketResponse] = set()
-        self._on_audio_discarded: Optional[Callable[[float], None]] = None
+        self._on_audio_discarded = on_audio_discarded
+        # マイクを使っている接続。同時に話せるのは1人だけ。
+        self._mic_owner: Optional[web.WebSocketResponse] = None
         self._commentary_history: Deque[Dict[str, Any]] = deque(maxlen=10)
-        self._thought_history: Deque[Dict[str, Any]] = deque(maxlen=20)
         self._event_log: Deque[Dict[str, Any]] = deque(maxlen=20)
         self._tracker_last_seen: float = 0.0
         self._gc_last_seen: float = 0.0
@@ -172,22 +174,14 @@ class WebServer:
             json.dumps(payload, ensure_ascii=False)
         ))
 
-    def push_turn_complete(self, turn_id: Optional[str] = None) -> None:
-        """Push turn completion notification to connected clients."""
-        payload = {"type": "turn_complete", "timestamp": time.time()}
-        if turn_id:
-            payload["turn_id"] = turn_id
-        self._fire_and_forget(self._broadcast(
-            json.dumps(payload, ensure_ascii=False)
-        ))
-
-    def push_thought(self, text: str) -> None:
-        """Push AI thinking process (reasoning) to connected clients."""
-        entry = {"text": text, "timestamp": time.time()}
-        self._thought_history.append(entry)
-        self._fire_and_forget(self._broadcast(
-            json.dumps({"type": "thought", **entry}, ensure_ascii=False)
-        ))
+    def push_turn_end(self, turn_id: str, outcome: str) -> None:
+        """発話の生成が終わったことを知らせる。outcome は TurnOutcome の値。"""
+        self._fire_and_forget(self._broadcast(json.dumps({
+            "type": "turn_end",
+            "turn_id": turn_id,
+            "outcome": outcome,
+            "timestamp": time.time(),
+        })))
 
     def build_audio_chunk_message(
         self,
@@ -225,19 +219,14 @@ class WebServer:
         """
         return bool(self._audio_output_clients)
 
-    def set_audio_discarded_callback(
-        self, callback: Optional[Callable[[float], None]]
-    ) -> None:
-        """クライアントが破棄した音声の長さ(ms)を受け取るコールバックを登録する。"""
-        self._on_audio_discarded = callback
-
-    def push_audio_control(self, action: str) -> None:
+    def push_audio_control(self, action: str, turn_id: Optional[str] = None) -> None:
         """Push an output audio control action to subscribed clients."""
         if not self._audio_output_clients:
             return
         self._fire_and_forget(self._broadcast_audio(json.dumps({
             "type": "output_audio_control",
             "action": action,
+            "turn_id": turn_id,
             "timestamp": time.time(),
         })))
 
@@ -274,7 +263,7 @@ class WebServer:
     def _build_status_dict(self) -> Dict[str, Any]:
         """Build system status dict (used by both broadcast and REST API)."""
         now = time.time()
-        streaming = self._get_streaming() if self._get_streaming else False
+        session = self._get_session_status() if self._get_session_status else {}
         port_status = (
             self._safe_call(self._get_port_status)
             if self._get_port_status
@@ -296,12 +285,13 @@ class WebServer:
             or self._source_receiving_from_port_status(port_status, "gc")
         )
         status = {
-            "gemini_connected": self._gemini_client.is_connected(),
-            "gemini_model": getattr(getattr(self._gemini_client, "_config", None), "model", "gemini-live-1"),
+            "gemini_connected": session.get("connected", False),
+            "gemini_model": session.get("model"),
+            "session_state": session.get("state"),
             "visual_stream_available": bool(self._visual_streamer and self._visual_streamer.is_available),
             "tracker_receiving": tracker_receiving,
             "gc_receiving": gc_receiving,
-            "streaming": streaming,
+            "streaming": session.get("streaming", False),
             "audio_output_mode": normalize_audio_output_mode(audio_output_mode),
             "audio_output_subscribers": len(self._audio_output_clients),
         }
@@ -350,7 +340,6 @@ class WebServer:
             "cards": cards,
             "status": self._build_status_dict(),
             "commentary_history": list(self._commentary_history),
-            "thought_history": list(self._thought_history),
             "event_log": list(self._event_log),
             "team_info": team_info,
         }
@@ -418,81 +407,74 @@ class WebServer:
             state = self._build_state_message()
             await ws.send_str(json.dumps(state, ensure_ascii=False))
 
-            ptt_start: Optional[float] = None
-            ptt_chunks: int = 0
-
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.TEXT:
                     try:
-                        data = json.loads(msg.data)
-                        msg_type = data.get("type")
-                        if msg_type == "audio_output_subscribe":
-                            enabled = bool(data.get("enabled"))
-                            if enabled:
-                                self._audio_output_clients.add(ws)
-                            else:
-                                self._audio_output_clients.discard(ws)
-                            await ws.send_str(json.dumps({
-                                "type": "audio_output_status",
-                                "subscribed": enabled,
-                                "timestamp": time.time(),
-                            }))
-                            logger.debug(
-                                "Output audio subscription %s, total: %d",
-                                "enabled" if enabled else "disabled",
-                                len(self._audio_output_clients),
-                            )
-                        elif msg_type == "audio_discarded":
-                            # バージインでブラウザが捨てた音声の長さ。
-                            # クライアント音声モードではサーバに破棄量が無いため、
-                            # これが唯一の実測値になる。
-                            if self._on_audio_discarded:
-                                try:
-                                    self._on_audio_discarded(
-                                        float(data.get("discarded_ms") or 0.0)
-                                    )
-                                except Exception:
-                                    logger.debug("audio_discarded callback failed")
-                        elif msg_type == "overlay_control":
-                            await self._broadcast(msg.data)
-                        elif msg_type == "user_text":
-                            text = data.get("text", "").strip()
-                            if text:
-                                if self._gemini_client.is_connected():
-                                    await self._gemini_client.send_text(text)
-                                    logger.info(f"[user_text] -> Gemini: 「{text}」")
-                                else:
-                                    logger.warning(f"[user_text] Gemini未接続のため送信スキップ: 「{text}」")
-                                self.push_event("USER_TEXT", {"text": text})
-                        elif msg_type == "audio_chunk":
-                            audio_data = data.get("data", "")
-                            if audio_data:
-                                if self._gemini_client.is_connected():
-                                    if ptt_start is None:
-                                        ptt_start = time.time()
-                                        ptt_chunks = 0
-                                        logger.info("[PTT] 録音開始")
-                                    await self._gemini_client.send_audio(audio_data)
-                                    ptt_chunks += 1
-                                else:
-                                    logger.warning("[audio_chunk] Gemini未接続")
-                        elif msg_type == "audio_end":
-                            if ptt_start is not None:
-                                duration = time.time() - ptt_start
-                                logger.info(f"[PTT] 完了 — {duration:.1f}秒 / {ptt_chunks}チャンク")
-                                self.push_event("USER_AUDIO", {"duration": round(duration, 1)})
-                                ptt_start = None
-                                ptt_chunks = 0
+                        await self._handle_ws_message(ws, json.loads(msg.data))
                     except Exception:
-                        pass
+                        logger.exception("Failed to handle WebSocket message")
                 elif msg.type == aiohttp.WSMsgType.ERROR:
                     break
         finally:
             self._ws_clients.discard(ws)
             self._audio_output_clients.discard(ws)
+            await self._end_mic(ws)
             logger.debug(f"WebSocket disconnected, total: {len(self._ws_clients)}")
 
         return ws
+
+    async def _handle_ws_message(
+        self, ws: web.WebSocketResponse, data: Dict[str, Any]
+    ) -> None:
+        msg_type = data.get("type")
+        if msg_type == "audio_output_subscribe":
+            enabled = bool(data.get("enabled"))
+            if enabled:
+                self._audio_output_clients.add(ws)
+            else:
+                self._audio_output_clients.discard(ws)
+            await ws.send_str(json.dumps({
+                "type": "audio_output_status",
+                "subscribed": enabled,
+                "timestamp": time.time(),
+            }))
+        elif msg_type == "audio_discarded":
+            # バージインでブラウザが捨てた音声の長さ。サーバ側では見込みしか
+            # 分からないので、これが唯一の実測値になる。
+            if self._on_audio_discarded:
+                self._on_audio_discarded(
+                    data.get("turn_id"), float(data.get("discarded_ms") or 0.0)
+                )
+        elif msg_type == "overlay_control":
+            await self._broadcast(json.dumps(data, ensure_ascii=False))
+        elif self._operator is None:
+            return
+        elif msg_type == "user_text":
+            text = str(data.get("text") or "").strip()
+            if not text:
+                return
+            if not await self._operator.operator_text(text):
+                logger.warning("[user_text] Gemini未接続のため送信スキップ")
+            self.push_event("USER_TEXT", {"text": text})
+        elif msg_type == "audio_start":
+            if self._mic_owner is None and await self._operator.mic_start():
+                self._mic_owner = ws
+                logger.info("[PTT] 録音開始")
+        elif msg_type == "audio_chunk":
+            if self._mic_owner is ws and data.get("data"):
+                await self._operator.mic_append(data["data"])
+        elif msg_type == "audio_end":
+            await self._end_mic(ws)
+
+    async def _end_mic(self, ws: web.WebSocketResponse) -> None:
+        """マイク入力を終える。話している途中で画面が閉じられたときも呼ぶ。"""
+        if self._mic_owner is ws and self._operator is not None:
+            logger.info("[PTT] 録音終了")
+            try:
+                await self._operator.mic_end()
+            finally:
+                # 終わりきるまで次の人に渡さない
+                self._mic_owner = None
 
     async def _handle_get_config(self, request: web.Request) -> web.Response:
         """Return current config with API key masked."""
@@ -523,19 +505,24 @@ class WebServer:
         if "commentary" in data:
             self._config.setdefault("commentary", {}).update(data["commentary"])
 
-        # Gemini settings — require restart
+        # 分析モデルの設定は、次の分析から反映される
+        if "analysis_agent" in data:
+            model = data["analysis_agent"].get("model")
+            if model:
+                self._config.setdefault("analysis_agent", {})["model"] = model
+
+        # Gemini settings — 次に実況を開始したときに反映される
         if "gemini" in data:
             gemini_data = data["gemini"]
             self._config.setdefault("gemini", {})
             if "model" in gemini_data:
                 self._config["gemini"]["model"] = gemini_data["model"]
-                restart_required.append("gemini.model")
             if "api_key" in gemini_data and gemini_data["api_key"] not in ("***", ""):
                 self._config["gemini"]["api_key"] = gemini_data["api_key"]
-                # キーは YAML に保存しないので、再起動しても引き継がれない
+                # キーは YAML に保存しないので、再起動すると失われる
                 warnings.append(
                     "APIキーは設定ファイルに保存されません。"
-                    "環境変数 GEMINI_API_KEY に設定して再起動してください"
+                    "再起動後も使うには、環境変数 GEMINI_API_KEY に設定してください"
                 )
 
         # Audio settings — require restart
@@ -653,11 +640,7 @@ class WebServer:
             data = {}
         log_path = data.get("log_path")
         loop = bool(data.get("loop", False))
-        try:
-            success = self._on_start_replay(log_path, loop)
-        except TypeError:
-            # Fallback for legacy handlers expecting (log_path, speed, loop)
-            success = self._on_start_replay(log_path, 1.0, loop)
+        success = self._on_start_replay(log_path, loop)
         return web.json_response({"success": success})
 
     async def _handle_replay_stop(self, request: web.Request) -> web.Response:

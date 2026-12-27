@@ -31,9 +31,6 @@ from analyze_ai_session import find_latest_session_log  # noqa: E402
 
 # 実況の連鎖を構成する遷移。speech_scheduler.SETPLAY_CHAIN と揃えること。
 from ssl_auto_streamer.commentary.speech_scheduler import SETPLAY_CHAIN  # noqa: E402
-from ssl_auto_streamer.logger.ai_logger import (  # noqa: E402
-    INTENTIONAL_INTERRUPT_REASONS,
-)
 
 MIN_REAL_SESSION_BYTES = 20_000
 
@@ -71,82 +68,44 @@ def is_chain_pair(victim: Optional[str], culprit: Optional[str]) -> bool:
 def analyze(path: Path) -> Dict[str, Any]:
     records = load_records(path)
 
-    # turn_id 単位に畳む。complete が二重に出る旧ログがあるため、
-    # 中断レコードを優先して 1 turn 1 結果にする。
-    turns: Dict[str, Dict[str, Any]] = {}
-    order: List[str] = []
-    for r in records:
-        if r.get("event") != "utterance":
-            continue
-        tid = r.get("turn_id")
-        if not tid:
-            continue
-        if tid not in turns:
-            turns[tid] = r
-            order.append(tid)
-        elif str(r.get("status", "")).startswith("interrupted"):
-            turns[tid] = r
-
-    prompts = [r for r in records if r.get("event") == "prompt_sent"]
+    prompts = {r["turn_id"]: r for r in records if r.get("event") == "prompt_sent"}
+    turns = {r["turn_id"]: r for r in records if r.get("event") == "utterance"}
+    # 見込みの後に実測が届くので、turn_id ごとに最後の1件が残る。
+    # 生成が完了した発話でも、再生中に切られていれば中断に数える。
+    cuts = {r["turn_id"]: r for r in records if r.get("event") == "playback_cut"}
     dropped = [r for r in records if r.get("event") == "dropped"]
     merged = [r for r in records if r.get("event") == "chain_merged"]
     catchups = [r for r in records if r.get("event") == "catchup"]
+    harmful = [c for c in cuts.values() if c["harmful"]]
+    intentional = [c for c in cuts.values() if c["intentional"]]
 
-    interrupted = [t for t in turns.values() if str(t.get("status", "")).startswith("interrupted")]
-
-    def is_intentional(t: Dict[str, Any]) -> bool:
-        """滞留の解消など、こちらから意図して切った中断か。"""
-        return t.get("interrupted_reason") in INTENTIONAL_INTERRUPT_REASONS
-
-    # harmful フィールドは新しいログにしか無いので、無ければその場で判定する
-    def harmful_of(t: Dict[str, Any]) -> bool:
-        if is_intentional(t):
-            return False
-        if "harmful" in t:
-            return bool(t["harmful"])
-        played = t.get("audio_played_duration_ms") or 0
-        text = (t.get("transcription") or "").strip()
-        if played < 3000:
-            return True
-        return bool(text) and not text.endswith(("。", "！", "？", "!", "?", "」", "…"))
-
-    harmful = [t for t in interrupted if harmful_of(t)]
-    intentional = [t for t in interrupted if is_intentional(t)]
-
-    # 誰が誰を中断したか: 中断レコードの直前に出ている別 turn の prompt_sent が犯人
+    # 誰が誰を中断したか: 切られた発話の、次に要求された発話が犯人
+    order = list(prompts)
     pairs: Counter = Counter()
     chain_internal = 0
-    seq = [r for r in records if r.get("event") in ("utterance", "prompt_sent")]
-    for i, r in enumerate(seq):
-        if r.get("event") != "utterance":
+    for turn_id in cuts:
+        if turn_id not in prompts or order.index(turn_id) + 1 >= len(order):
             continue
-        if not str(r.get("status", "")).startswith("interrupted"):
-            continue
-        victim = r.get("event_type") or r.get("trigger")
-        for j in range(i - 1, -1, -1):
-            if seq[j].get("event") != "prompt_sent":
-                continue
-            if seq[j].get("turn_id") == r.get("turn_id"):
-                break
-            culprit = seq[j].get("event_type") or seq[j].get("trigger")
-            pairs[(victim, culprit)] += 1
-            if is_chain_pair(victim, culprit):
-                chain_internal += 1
-            break
+        victim = prompts[turn_id]["event_type"]
+        culprit = prompts[order[order.index(turn_id) + 1]]["event_type"]
+        pairs[(victim, culprit)] += 1
+        if is_chain_pair(victim, culprit):
+            chain_internal += 1
 
     # 発話 1 本あたりの所要時間と、セッション長あたりの中断頻度
     times = [parse_ts(r.get("ts")) for r in records]
     times = [t for t in times if t]
     span_min = ((max(times) - min(times)).total_seconds() / 60.0) if len(times) > 1 else 0.0
 
-    played = sorted(t.get("audio_played_duration_ms") or 0 for t in harmful)
+    played = sorted(c["audio_played_duration_ms"] for c in harmful)
 
     return {
         "path": path,
         "span_min": span_min,
         "prompts": len(prompts),
         "turns": len(turns),
-        "interrupted": len(interrupted),
+        "unfinished": len(prompts.keys() - turns.keys()),
+        "interrupted": len(cuts),
         "harmful": len(harmful),
         "chain_internal": chain_internal,
         "intentional": len(intentional),
@@ -159,8 +118,8 @@ def analyze(path: Path) -> Dict[str, Any]:
         "pairs": pairs,
         "harmful_median_played_ms": played[len(played) // 2] if played else 0,
         "harmful_samples": [
-            (t.get("audio_played_duration_ms"), (t.get("transcription") or "")[:40])
-            for t in harmful[:6]
+            (c["audio_played_duration_ms"], c["played_text_estimate"][:40])
+            for c in harmful[:6]
         ],
     }
 
@@ -181,7 +140,7 @@ def print_report(results: List[Dict[str, Any]]) -> None:
             f"{r['path'].name:<34}{r['turns']:>6}{r['interrupted']:>6}"
             f"{r['harmful']:>6}{r['chain_internal']:>7}{rate:>7.1f}%"
         )
-        for k in ("turns", "interrupted", "harmful", "chain_internal", "prompts",
+        for k in ("turns", "unfinished", "interrupted", "harmful", "chain_internal", "prompts",
                   "dropped", "merged", "merged_steps", "intentional", "catchups",
                   "catchup_waited_sec", "catchup_skipped"):
             total[k] += r[k]
@@ -201,13 +160,12 @@ def print_report(results: List[Dict[str, Any]]) -> None:
     print()
     print("【受け入れ条件に対応する指標】")
     print(f"  有害中断（断片で切断）        : {total['harmful']} 件   ← 目標 0 近傍")
-    print(f"  連鎖内の reflex→reflex 中断   : {total['chain_internal']} 件   ← 目標 0")
+    print(f"  連鎖内の実況どうしの中断      : {total['chain_internal']} 件   ← 目標 0")
     print(f"  意図しない中断率              : {accidental_rate:.1f}%   ← 目標 < 10%"
           f"（全中断 {rate:.1f}% のうち意図した立て直し {total['intentional']} 件を除く）")
     if total["span_min"]:
         print(f"  中断頻度                      : {total['interrupted'] / total['span_min']:.2f} 回/分")
-    if total["turns"]:
-        print(f"  プロンプト/発話ターン比       : {total['prompts'] / total['turns']:.2f}")
+    print(f"  終了の記録がない発話          : {total['unfinished']} 件   ← 必ず 0")
     print(f"  合流した連鎖                  : {total['merged']} 件 "
           f"({total['merged_steps']} ステップを吸収)")
     print(f"  鮮度切れ破棄                  : {total['dropped']} 件   ← 増えすぎなら実況が遅延している")

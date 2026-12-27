@@ -44,7 +44,8 @@ class AudioOutputPlayer {
     this.clear();
   }
 
-  clear() {
+  /** @param {string} [turnId] 捨てる音声の発話。破棄した長さと一緒に通知する。 */
+  clear(turnId) {
     const discardedMs = this.pendingSeconds * 1000;
 
     if (this._ctx && this._gain) {
@@ -85,7 +86,7 @@ class AudioOutputPlayer {
 
     if (discardedMs > 1 && this._onDiscarded) {
       try {
-        this._onDiscarded(discardedMs);
+        this._onDiscarded(discardedMs, turnId);
       } catch (e) {
         // 通知に失敗しても再生には影響させない。
       }

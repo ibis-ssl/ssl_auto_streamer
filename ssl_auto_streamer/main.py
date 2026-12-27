@@ -82,6 +82,9 @@ def load_config(args: argparse.Namespace) -> Dict[str, Any]:
     if getattr(args, "exit_on_replay_finish", False):
         config["ssl"]["replay_exit_on_finish"] = args.exit_on_replay_finish
 
+    if getattr(args, "ai_log_dir", None):
+        config["ai_logger"]["log_dir"] = str(Path(args.ai_log_dir).resolve())
+
     if getattr(args, "auto_start", False):
         config["commentary"]["auto_start"] = True
 
@@ -192,6 +195,11 @@ def main() -> None:
         help="Automatically shut down application when log replay finishes",
     )
     parser.add_argument(
+        "--ai-log-dir",
+        default=None,
+        help="Directory for AI session logs (default: logs/ai)",
+    )
+    parser.add_argument(
         "--audio-output-mode",
         choices=VALID_AUDIO_OUTPUT_MODES,
         default=None,
@@ -234,7 +242,6 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        loop.run_until_complete(app.shutdown())
         loop.close()
 
 

@@ -1,6 +1,5 @@
-import json
-
-from ssl_auto_streamer.data import generate_initial_context
+from ssl_auto_streamer.commentary.prompts import PromptBuilder, build_knowledge
+from ssl_auto_streamer.statler import WorldModelWriter
 
 
 def _ssl_rules():
@@ -32,7 +31,7 @@ def _team_profiles():
     }
 
 
-def test_generate_initial_context_includes_tournament_context_when_provided():
+def test_knowledge_includes_tournament_context_when_provided():
     tournament_context = {
         "tournament": {"name": "RoboCup Japan Open 2026"},
         "round_robin": {
@@ -48,21 +47,19 @@ def test_generate_initial_context_includes_tournament_context_when_provided():
         },
     }
 
-    context = json.loads(
-        generate_initial_context(
-            _ssl_rules(),
-            _team_profiles(),
-            blue_team_name="ibis",
-            tournament_context=tournament_context,
-        )
+    context = build_knowledge(
+        _ssl_rules(),
+        _team_profiles(),
+        blue_team_name="ibis",
+        tournament_context=tournament_context,
     )
 
     assert context["tournament_context"] == tournament_context
     assert context["tournament_context"]["round_robin"]["results"][0]["score_a"] == 6
 
 
-def test_generate_initial_context_omits_tournament_context_when_not_provided():
-    context = json.loads(generate_initial_context(_ssl_rules(), _team_profiles()))
+def test_knowledge_omits_tournament_context_when_not_provided():
+    context = build_knowledge(_ssl_rules(), _team_profiles())
 
     assert "tournament_context" not in context
 
@@ -75,36 +72,40 @@ def test_tournament_context_does_not_require_calculated_standings():
         }
     }
 
-    context = json.loads(
-        generate_initial_context(
-            _ssl_rules(),
-            _team_profiles(),
-            tournament_context=tournament_context,
-        )
+    context = build_knowledge(
+        _ssl_rules(),
+        _team_profiles(),
+        tournament_context=tournament_context,
     )
 
     assert "standings" not in context["tournament_context"]
     assert "points" not in context["tournament_context"]["round_robin"]
 
 
-def test_initial_context_keeps_rule_limits_separate_from_actual_count():
-    context = json.loads(generate_initial_context(_ssl_rules(), _team_profiles()))
+def test_knowledge_keeps_rule_limits_separate_from_actual_count():
+    context = build_knowledge(_ssl_rules(), _team_profiles())
 
     assert context["ssl_rules"]["robot_limits"] == "test robot limits"
     assert "robots_on_field" not in context["ssl_rules"]
 
 
-def test_initial_context_carries_actual_robot_counts():
-    counts = {"blue": 6, "yellow": 4}
+def test_briefing_carries_actual_robot_counts_and_history():
+    """ルール上の上限ではなく実際の台数を渡し、途中からでも続けられるようにする。"""
+    writer = WorldModelWriter()
+    prompts = PromptBuilder(writer, "規則", _ssl_rules(), _team_profiles())
+    assert '"robots_on_field": {"blue": null, "yellow": null}' in prompts.briefing()
+    assert "robots_on_field" not in prompts.instructions()
 
-    context = json.loads(
-        generate_initial_context(_ssl_rules(), _team_profiles(), robot_counts=counts)
-    )
-
-    assert context["robots_on_field"] == counts
+    writer.add_event("SHOT", {"ball_speed": 5.0, "metadata": {"team": "blue"}})
+    assert "SHOT" in prompts.briefing()
 
 
-def test_initial_context_robot_counts_are_none_without_tracker_data():
-    context = json.loads(generate_initial_context(_ssl_rules(), _team_profiles()))
-
-    assert context["robots_on_field"] == {"blue": None, "yellow": None}
+def test_instructions_follow_team_names_only():
+    writer = WorldModelWriter()
+    prompts = PromptBuilder(writer, "規則", _ssl_rules(), _team_profiles())
+    before = prompts.instructions()
+    assert before.startswith("規則")
+    writer.add_event("SHOT", {"ball_speed": 5.0})
+    assert prompts.instructions() == before, "試合の進行では変わらない"
+    writer._blue_team_name = "ibis"
+    assert "アイビス" in prompts.instructions()

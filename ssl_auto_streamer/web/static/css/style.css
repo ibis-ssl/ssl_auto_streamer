@@ -791,37 +791,8 @@ main {
 }
 
 /* ==========================================================================
-   AI Thought Process & Transcription Panels
+   Transcription Panel
    ========================================================================== */
-#thought-panel {
-  border-color: rgba(255, 183, 124, 0.25);
-}
-
-.thought-icon {
-  color: var(--md-sys-color-tertiary);
-}
-
-.thought-text {
-  font-size: 13px;
-  font-style: italic;
-  line-height: 1.6;
-  min-height: 2em;
-  color: var(--md-sys-color-on-surface-variant);
-  background: var(--md-sys-color-surface-container-low);
-  padding: 10px 14px;
-  border-left: 3px solid var(--md-sys-color-tertiary);
-  border-radius: var(--md-sys-shape-corner-sm);
-  white-space: pre-wrap;
-  word-break: break-word;
-  animation: shimmer 3s infinite ease-in-out;
-}
-
-.thought-text:empty::before {
-  content: "（AI思考待機中）";
-  color: var(--md-sys-color-outline);
-  font-style: normal;
-}
-
 .transcription-text {
   font-size: 14px;
   font-weight: 500;

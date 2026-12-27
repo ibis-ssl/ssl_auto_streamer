@@ -4,22 +4,19 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT.
 
-"""Analysis Agent - REST API で上位 Gemini モデルによる深い試合分析を行う。"""
+"""Analysis Agent - Interactions API で別の Gemini モデルに深い試合分析をさせる。"""
 
+import asyncio
 import json
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
-try:
-    import aiohttp
-
-    AIOHTTP_AVAILABLE = True
-except ImportError:
-    AIOHTTP_AVAILABLE = False
-
+from ssl_auto_streamer.gemini.live_session import create_client
 from ssl_auto_streamer.statler import WorldModelWriter
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_ANALYSIS_MODEL = "gemini-3.5-flash-lite"
 
 # 分析タイプごとのプロンプトテンプレート
 _PROMPT_TEMPLATES: Dict[str, str] = {
@@ -56,9 +53,9 @@ _PROMPT_TEMPLATES: Dict[str, str] = {
 
 
 class AnalysisAgent:
-    """REST API で上位 Gemini モデルによる深い試合分析を行うエージェント。
+    """試合データを集め、必要ならツールも使わせて、読み上げ用の分析文を作る。
 
-    tool_declarations: Live API と共有する function_declarations のうち
+    tool_declarations: 実況モデルと共有する function_declarations のうち
         request_analysis を除いたリスト（再帰防止）。
     tool_executor: FunctionHandler.handle（同期）を渡す。
     """
@@ -67,62 +64,56 @@ class AnalysisAgent:
         self,
         writer: WorldModelWriter,
         config: Dict[str, Any],
+        get_api_key: Callable[[], str] = lambda: "",
         tool_declarations: Optional[List[Dict[str, Any]]] = None,
         tool_executor: Optional[Callable[[str, Dict[str, Any]], Dict[str, Any]]] = None,
         tournament_context: Optional[Dict[str, Any]] = None,
     ):
         self._writer = writer
-        self._enabled = config.get("enabled", True)
-        self._model = config.get("model", "gemini-3.5-flash-lite")
-        self._api_key = config.get("api_key", "")
-        self._temperature = config.get("temperature", 0.7)
-        self._max_tokens = config.get("max_output_tokens", 512)
-        self._timeout = config.get("timeout_seconds", 5)
-        self._max_tool_iterations = config.get("max_tool_iterations", 3)
-        self._tool_declarations = tool_declarations or []
+        self._config = config
+        self._get_api_key = get_api_key
+        self._tools = [{"type": "function", **d} for d in tool_declarations or []]
         self._tool_executor = tool_executor
         self._tournament_context = tournament_context or {}
-        self._session: Optional[Any] = None  # aiohttp.ClientSession
-
-    async def start(self) -> None:
-        """HTTP セッションを開始する。"""
-        if not AIOHTTP_AVAILABLE:
-            logger.warning("aiohttp not available; AnalysisAgent will use fallback only")
-            return
-        self._session = aiohttp.ClientSession()
-        logger.info(
-            f"AnalysisAgent started (model={self._model}, "
-            f"tools={len(self._tool_declarations)})"
-        )
+        self._client: Any = None
+        self._client_key = ""
 
     async def close(self) -> None:
-        """HTTP セッションを閉じる。"""
-        if self._session:
-            await self._session.close()
-            self._session = None
+        client, self._client = self._client, None
+        if client is not None:
+            await client.aio.aclose()
+
+    async def _get_client(self) -> Any:
+        key = self._get_api_key()
+        if not key:
+            raise ValueError("GEMINI_API_KEY not set")
+        if self._client is None or key != self._client_key:
+            await self.close()
+            self._client = create_client(key)
+            self._client_key = key
+        return self._client
 
     async def analyze(self, analysis_type: str, context: Optional[str] = None) -> Dict[str, Any]:
-        """指定した分析タイプで試合データを収集し、上位モデルに分析させる。"""
-        if not self._enabled:
+        """指定した分析タイプで試合データを収集し、分析させる。
+
+        制限時間は、ツールの往復を含めた全体にかかる。待つ間、実況は続きを話せない。
+        """
+        if not self._config.get("enabled", True):
             return {"analysis": "分析機能は現在無効です。"}
 
         data = self._collect_initial_data(analysis_type)
         prompt = self._build_prompt(analysis_type, data, context)
-
-        if not self._api_key:
-            logger.warning("AnalysisAgent: api_key not set, using fallback")
-            return self._fallback_analysis(analysis_type, data)
-
-        if not AIOHTTP_AVAILABLE or not self._session:
-            logger.warning("AnalysisAgent: aiohttp unavailable, using fallback")
-            return self._fallback_analysis(analysis_type, data)
-
         try:
-            result_text = await self._call_rest_api(prompt)
-            logger.info(f"AnalysisAgent: {analysis_type} analysis completed")
-            return {"analysis": result_text}
+            text = await asyncio.wait_for(
+                self._generate(prompt), self._config.get("timeout_seconds", 5)
+            )
+            logger.info("AnalysisAgent: %s analysis completed", analysis_type)
+            return {"analysis": text}
         except Exception as e:
-            logger.warning(f"AnalysisAgent REST API error ({analysis_type}): {e}, using fallback")
+            logger.warning(
+                "AnalysisAgent failed (%s): %s: %s, using fallback",
+                analysis_type, type(e).__name__, e,
+            )
             return self._fallback_analysis(analysis_type, data)
 
     def _collect_initial_data(self, analysis_type: str) -> Dict[str, Any]:
@@ -182,75 +173,46 @@ class AnalysisAgent:
 
         return tournament_constraint + template.format(data=data_str, context_hint=context_hint)
 
-    async def _call_rest_api(self, prompt: str) -> str:
-        """Gemini REST API を Function Calling ループ付きで呼び出し、最終テキストを返す。"""
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/"
-            f"models/{self._model}:generateContent?key={self._api_key}"
-        )
-
-        contents: List[Dict[str, Any]] = [
-            {"role": "user", "parts": [{"text": prompt}]}
+    async def _generate(self, prompt: str) -> str:
+        """モデルが文章を返すまで、ツールの呼び出しに応え続ける。"""
+        client = await self._get_client()
+        # 試合データをサーバーに残さないため store=False にし、履歴は毎回渡し直す
+        history: List[Any] = [
+            {"type": "user_input", "content": [{"type": "text", "text": prompt}]}
         ]
-        payload: Dict[str, Any] = {
-            "contents": contents,
-            "generationConfig": {
-                "temperature": self._temperature,
-                "maxOutputTokens": self._max_tokens,
-            },
-        }
-        if self._tool_declarations:
-            payload["tools"] = [{"function_declarations": self._tool_declarations}]
+        for _ in range(self._config.get("max_tool_iterations", 3) + 1):
+            interaction = await client.aio.interactions.create(
+                model=self._config.get("model") or DEFAULT_ANALYSIS_MODEL,
+                store=False,
+                input=history,
+                tools=self._tools,
+                generation_config={
+                    "max_output_tokens": self._config.get("max_output_tokens", 512)
+                },
+            )
+            calls = [s for s in interaction.steps if s.type == "function_call"]
+            if not calls:
+                if not interaction.output_text:
+                    raise ValueError(f"No text in response (status={interaction.status})")
+                return interaction.output_text.strip()
 
-        timeout = aiohttp.ClientTimeout(total=self._timeout)
-
-        for iteration in range(self._max_tool_iterations + 1):
-            async with self._session.post(url, json=payload, timeout=timeout) as resp:
-                resp.raise_for_status()
-                body = await resp.json()
-
-            candidates = body.get("candidates", [])
-            if not candidates:
-                raise ValueError("No candidates in response")
-
-            response_content = candidates[0].get("content", {})
-            parts = response_content.get("parts", [])
-
-            function_call_parts = [p for p in parts if "functionCall" in p]
-            text_parts = [p for p in parts if "text" in p]
-
-            if not function_call_parts:
-                if text_parts:
-                    return " ".join(p["text"] for p in text_parts).strip()
-                raise ValueError("No text in final response")
-
-            # モデルの関数呼び出しをコンテキストに追加
-            contents.append({"role": "model", "parts": parts})
-
-            # 各関数を実行してレスポンスを構築
-            function_response_parts = []
-            for fc_part in function_call_parts:
-                fc = fc_part["functionCall"]
-                fc_name = fc.get("name", "")
-                fc_args = fc.get("args", {})
-                logger.debug(f"AnalysisAgent tool call [{iteration+1}]: {fc_name}({fc_args})")
-
-                if self._tool_executor:
-                    result = self._tool_executor(fc_name, fc_args)
-                else:
-                    result = {"error": f"No tool executor configured: {fc_name}"}
-
-                function_response_parts.append({
-                    "functionResponse": {
-                        "name": fc_name,
-                        "response": result,
+            history.extend(interaction.steps)
+            for call in calls:
+                logger.debug("AnalysisAgent tool call: %s(%s)", call.name, call.arguments)
+                result = (
+                    self._tool_executor(call.name, call.arguments)
+                    if self._tool_executor
+                    else {"error": f"No tool executor configured: {call.name}"}
+                )
+                history.append(
+                    {
+                        "type": "function_result",
+                        "call_id": call.id,
+                        "name": call.name,
+                        "result": result,
                     }
-                })
-
-            contents.append({"role": "user", "parts": function_response_parts})
-            payload["contents"] = contents
-
-        raise ValueError(f"Max tool iterations ({self._max_tool_iterations}) reached without final text response")
+                )
+        raise ValueError("Max tool iterations reached without final text response")
 
     def _fallback_analysis(self, analysis_type: str, data: Dict[str, Any]) -> Dict[str, Any]:
         """API が利用できない場合のフォールバック分析テキストを生成する。"""

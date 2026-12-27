@@ -6,17 +6,90 @@
 
 """Unit tests for the analysis agent, function handler and commentary flow."""
 
+import asyncio
+from types import SimpleNamespace
+
+from ssl_auto_streamer.commentary.prompts import EVENT_PRIORITIES, EVENT_TEMPLATES, PromptBuilder
+from ssl_auto_streamer.gemini import analysis_agent
 from ssl_auto_streamer.gemini.analysis_agent import AnalysisAgent
 from ssl_auto_streamer.gemini.function_handler import FunctionHandler
 from ssl_auto_streamer.statler.world_model_writer import WorldModelWriter
 
 
-def test_analysis_agent_defaults():
-    """Verify AnalysisAgent defaults to gemini-3.5-flash-lite."""
+class FakeAnalysisSdk:
+    """1回目はツールを呼び、2回目で答える通常の Interactions API。"""
+
+    def __init__(self, error=None):
+        self.requests = []
+        self.error = error
+        self.aio = SimpleNamespace(interactions=self, aclose=self._aclose)
+
+    async def _aclose(self):
+        pass
+
+    async def create(self, **params):
+        self.requests.append({**params, "input": list(params["input"])})
+        if self.error:
+            raise self.error
+        if len(self.requests) == 1:
+            step = SimpleNamespace(
+                type="function_call", id="c1", name="get_match_stats", arguments={}
+            )
+            return SimpleNamespace(steps=[step], output_text="", status="requires_action")
+        return SimpleNamespace(steps=[], output_text=" 青が優勢 ", status="completed")
+
+
+def _analyze(sdk, monkeypatch, **config):
+    monkeypatch.setattr(analysis_agent, "create_client", lambda key: sdk)
     writer = WorldModelWriter()
-    agent = AnalysisAgent(writer=writer, config={})
-    assert agent._model == "gemini-3.5-flash-lite"
-    assert agent._timeout == 5
+
+    async def main():
+        agent = AnalysisAgent(
+            writer=writer,
+            config=config,
+            get_api_key=lambda: "SECRET-KEY",
+            tool_declarations=[{"name": "get_match_stats", "parameters": {}}],
+            tool_executor=FunctionHandler(writer).handle,
+        )
+        try:
+            return (await agent.analyze("momentum"))["analysis"]
+        finally:
+            await agent.close()
+
+    return asyncio.run(main())
+
+
+def test_analysis_agent_answers_tool_calls_statelessly(monkeypatch):
+    """試合データをサーバーに残さず、履歴を渡し直してツールの往復を続けること。"""
+    sdk = FakeAnalysisSdk()
+    assert _analyze(sdk, monkeypatch) == "青が優勢"
+    first, second = sdk.requests
+    assert first["model"] == "gemini-3.5-flash-lite"
+    assert first["store"] is second["store"] is False
+    assert first["tools"] == [{"type": "function", "name": "get_match_stats", "parameters": {}}]
+    assert second["input"][0] == first["input"][0]
+    assert second["input"][1].type == "function_call"
+    assert second["input"][2]["call_id"] == "c1"
+    assert "blue" in second["input"][2]["result"]
+
+
+def test_analysis_agent_failure_falls_back_without_leaking_key(monkeypatch, caplog):
+    sdk = FakeAnalysisSdk(error=RuntimeError("429"))
+    assert "続いている" in _analyze(sdk, monkeypatch)
+    assert "429" in caplog.text
+    assert "SECRET-KEY" not in caplog.text
+
+
+def test_analysis_agent_time_limit_covers_the_whole_loop(monkeypatch):
+    sdk = FakeAnalysisSdk()
+    original = sdk.create
+
+    async def slow(**params):
+        await asyncio.sleep(0.15)
+        return await original(**params)
+
+    sdk.create = slow
+    assert "続いている" in _analyze(sdk, monkeypatch, timeout_seconds=0.2)
 
 
 def test_function_handler_new_tools():
@@ -120,270 +193,47 @@ def test_visual_streamer_rendering():
     assert streamer.get_last_frame() == frame_bytes
 
 
-def test_scheduler_gates_speech_and_allows_goal_barge_in():
-    """発話中は喋らせず、得点だけが割り込むこと。
-
-    旧実装は barge_in=auto のとき発話中でも即送信していた。Live API は新しい turn を
-    受け取った時点で生成中のターンを切るので、これが中断の直接の原因だった。
-    """
-    import asyncio
-    from ssl_auto_streamer.app import CommentaryApp
-    from ssl_auto_streamer.event_detector import DetectedEvent
-
-    async def _test():
-        config = {
-            "gemini": {"api_key": "dummy"},
-            "commentary": {
-                "chain_hold_window": 0.05,
-                "max_chain_hold": 0.1,
-            },
-            "web": {"enabled": False},
-        }
-        app = CommentaryApp(config)
-
-        app._connected = True
-        app._streaming = True
-        app._gemini_client._is_generating = True  # 発話中を模擬
-
-        sent = []
-
-        async def mock_send_reflex(payload, priority):
-            sent.append((payload, priority))
-
-        app._send_reflex = mock_send_reflex
-        app._scheduler.start()
-
-        def fire(event_type, **meta):
-            app._on_detected_event(
-                DetectedEvent(
-                    event_type=event_type,
-                    position=(0.0, 0.0),
-                    ball_speed=0.0,
-                    confidence=1.0,
-                    metadata=meta,
-                )
-            )
-
-        # 発話中に届いた通常イベントは、送信されずに保留される
-        fire("PASS")
-        await asyncio.sleep(0.3)
-        assert sent == [], "発話中に turn を送ると、その発話自身が切られる"
-
-        # 得点は発話中でも即座に割り込む
-        fire("GOAL", by_team="blue")
-        await asyncio.sleep(0.1)
-        assert len(sent) == 1, "GOAL は待たせてはいけない"
-
-        # バージインで切られた「古いターン」の完了通知が遅れて届いても、
-        # 今要求したばかりの GOAL 実況のガードを解除してはいけない。
-        # 解除すると、鳴り出す前のゴール実況をさらに潰すことになる。
-        # 実クライアントは interrupted / turnComplete の受信時に is_generating を
-        # False にするので、そこまで含めて再現する。
-        app._gemini_client._is_generating = False
-        app._on_gemini_interrupted()
-        app._on_turn_complete()
-        fire("STOP")
-        await asyncio.sleep(0.3)
-        assert len(sent) == 1, (
-            "切られた側の完了通知で、新しい要求のガードが外れている"
-        )
-
-        # 応答が返らないうちは、次の turn も送らない
-        # （Gemini は応答開始まで1秒前後かかり、その間に送ると即座に切られる）
-        fire("PASS")
-        await asyncio.sleep(0.3)
-        assert len(sent) == 1, "応答待ちの間に turn を送ってはいけない"
-
-        # 音声が実際に返り、そのターンが完了すれば次を喋れるようになる
-        app._on_audio_received(b"\x00" * 1000)
-        app._on_turn_complete()
-        fire("HALT")
-        await asyncio.sleep(0.3)
-        assert len(sent) == 2
-
-        await app._scheduler.stop()
-
-    asyncio.run(_test())
-
-
-def test_setplay_chain_is_narrated_as_one_turn():
-    """ファール→ストップ→ボールプレイスメントが1本の実況にまとまること。"""
-    import asyncio
-    import json
-    from ssl_auto_streamer.app import CommentaryApp
-    from ssl_auto_streamer.event_detector import DetectedEvent
-
-    async def _test():
-        config = {
-            "gemini": {"api_key": "dummy"},
-            "commentary": {
-                "chain_hold_window": 0.1,
-                "max_chain_hold": 1.0,
-            },
-            "web": {"enabled": False},
-        }
-        app = CommentaryApp(config)
-        app._connected = True
-        app._streaming = True
-
-        sent = []
-
-        async def mock_send_reflex(payload, priority):
-            sent.append(json.loads(payload))
-
-        app._send_reflex = mock_send_reflex
-        app._scheduler.start()
-
-        for event_type in ("FOUL", "STOP", "BALL_PLACEMENT"):
-            app._on_detected_event(
-                DetectedEvent(
-                    event_type=event_type,
-                    position=(0.0, 0.0),
-                    ball_speed=0.0,
-                    confidence=1.0,
-                    metadata={"by_team": "blue"},
-                )
-            )
-            await asyncio.sleep(0.02)
-
-        await asyncio.sleep(0.5)
-        await app._scheduler.stop()
-
-        assert len(sent) == 1, f"連鎖は1本にまとまるべき: {sent}"
-        assert sent[0]["mode"] == "reflex_chain"
-        assert sent[0]["steps"] == ["FOUL", "STOP", "BALL_PLACEMENT"]
-
-    asyncio.run(_test())
-
-
-def test_autonomous_commentary_reader():
-    """Verify generate_analysis generates autonomous payloads when requested."""
+def test_analysis_prompt_lets_the_model_choose_its_angle():
     writer = WorldModelWriter()
-    from ssl_auto_streamer.statler.world_model_reader import WorldModelReader
-
-    reader = WorldModelReader(writer)
-
-    # 1. Autonomous mode
-    auto_req = reader.generate_analysis(autonomous=True)
-    assert auto_req is not None
-    assert auto_req.event_data is not None
-    assert auto_req.event_data.get("mode") == "analyst"
-    assert "自律" in auto_req.event_data.get("instruction", "")
-    assert "play_situation" in auto_req.event_data.get("context", {})
-
-    # 2. Rule-based mode (backward compatibility, requires highlights or recent_events)
-    writer.add_event("PASS", {})
-    rule_req = reader.generate_analysis(autonomous=False)
-    assert rule_req is not None
-    assert rule_req.event_data is not None
-    assert rule_req.event_data.get("analysis_type") in (
-        "team_introduction",
-        "game_summary",
-    )
+    message = PromptBuilder(writer).analysis()
+    assert "自律" in message["instruction"]
+    assert "play_situation" in message["situation"]
+    writer.add_event("GOAL", {"metadata": {"by_team": "blue"}})
+    assert PromptBuilder(writer).analysis()["highlight"]["type"] == "GOAL"
 
 
-def test_autonomous_commentary_app_integration():
-    """Verify CommentaryApp triggers autonomous commentary on stop events."""
-    import asyncio
-    import json
-    from ssl_auto_streamer.app import CommentaryApp
-    from ssl_auto_streamer.event_detector import DetectedEvent
-
-    async def _test():
-        config = {
-            "gemini": {"api_key": "dummy"},
-            "commentary": {
-                "mode": "auto",
-                "chain_hold_window": 0.05,
-                "max_chain_hold": 0.1,
-            },
-            "web": {"enabled": False},
-        }
-        app = CommentaryApp(config)
-        assert app._commentary_mode == "auto"
-
-        app._connected = True
-        app._streaming = True
-
-        sent_payloads = []
-
-        async def mock_send_reflex(payload, priority):
-            sent_payloads.append((payload, priority))
-
-        app._send_reflex = mock_send_reflex
-        app._scheduler.start()
-
-        # Trigger a stoppage event (STOP)
-        stop_ev = DetectedEvent(
-            event_type="STOP",
-            position=(0.0, 0.0),
-            ball_speed=0.0,
-            confidence=1.0,
-            metadata={"command": "STOP"},
-        )
-        app._on_detected_event(stop_ev)
-        # 連鎖の後続を待つホールド窓が閉じるまで待つ
-        await asyncio.sleep(0.4)
-
-        assert len(sent_payloads) == 1
-        payload_str, priority = sent_payloads[0]
-        payload = json.loads(payload_str)
-        assert "event" in payload
-        assert payload["event"]["data"].get("autonomous_analysis") is True
-        assert "一時停止" in payload["event"]["data"].get("instruction", "")
-
-        # Test Web config update updates _commentary_mode
-        app._on_web_config_update({"commentary": {"mode": "rule_based"}})
-        assert app._commentary_mode == "rule_based"
-
-        await app._scheduler.stop()
-
-    asyncio.run(_test())
-
-
-def test_reflex_payload_carries_play_phase():
-    """実況の文体（単語か文章か）を切り替える手がかりを reflex にも載せる。"""
-    import json as _json
-
-    from ssl_auto_streamer.statler.world_model_reader import WorldModelReader
-
+def test_goal_under_review_is_not_called_early():
     writer = WorldModelWriter()
-    reader = WorldModelReader(writer)
+    writer.add_event("POSSIBLE_GOAL", {"metadata": {"by_team": "blue"}})
+    message = PromptBuilder(writer).analysis()
+    assert "VAR" in message["instruction"]
+    assert "highlight" not in message, "判定前の得点を、決まったこととして渡さない"
+    assert EVENT_PRIORITIES["POSSIBLE_GOAL"] == 3
 
+
+def test_event_message_carries_play_phase():
+    """実況の文体（単語か文章か）を切り替える手がかりを、どの発話にも載せる。"""
+    writer = WorldModelWriter()
+    prompts = PromptBuilder(writer)
     writer._play_situation_name = "NORMAL_START"
-    req = reader.generate_reflex("SHOT", {"confidence": 1.0})
-    payload = _json.loads(reader.to_gemini_json(req))
-    assert payload["context"]["play_phase"] == "INPLAY"
-
+    assert prompts.event("SHOT", {})["situation"]["play_phase"] == "INPLAY"
     writer._play_situation_name = "STOP"
-    req = reader.generate_reflex("STOP", {})
-    payload = _json.loads(reader.to_gemini_json(req))
-    assert payload["context"]["play_phase"] == "STOPPED"
+    assert prompts.event("STOP", {})["situation"]["play_phase"] == "STOPPED"
 
 
-def test_inplay_reflex_instructions_do_not_demand_robot_ids():
+def test_inplay_instructions_do_not_demand_robot_ids():
     """機体番号は視聴者が追えないので、実況中のテンプレートから要求しない。"""
-    from ssl_auto_streamer.statler.world_model_reader import WorldModelReader
-
-    writer = WorldModelWriter()
-    reader = WorldModelReader(writer)
-
     for event_type in ("SHOT", "FAST_SHOT", "SAVE", "INTERCEPTION", "COLLISION"):
-        instruction = reader._reflex_templates[event_type]["instruction"]
+        instruction = EVENT_TEMPLATES[event_type]["instruction"]
         assert "言わない" in instruction, event_type
         assert "IDを" not in instruction, event_type
 
 
-def test_reflex_instructions_are_front_loaded():
+def test_instructions_are_front_loaded():
     """断ち切られても要点が残るよう、テンプレートは必ず先頭の一言を指定する。"""
-    from ssl_auto_streamer.statler.world_model_reader import WorldModelReader
-
-    writer = WorldModelWriter()
-    reader = WorldModelReader(writer)
-
     # 状況を1語で言うだけのイベント（STOP/HALT など）には前後関係が無いので対象外。
     exempt = {"STOP", "HALT", "PREPARED", "POSSIBLE_GOAL", "INPLAY_START"}
-    for event_type, template in reader._reflex_templates.items():
+    for event_type, template in EVENT_TEMPLATES.items():
         if event_type in exempt:
             continue
         instruction = template["instruction"]
