@@ -600,7 +600,7 @@ function formatSeconds(value) {
 // ===== Status Indicators =====
 function updateStatusIndicators(status) {
   if (!status) return;
-  const geminiLabel = status.gemini_model ? `Gemini (${status.gemini_model})` : 'Gemini 3.8 Live';
+  const geminiLabel = status.gemini_model ? `Gemini (${status.gemini_model})` : 'Gemini Live';
   setStatusDot('status-gemini', status.gemini_connected, geminiLabel);
   setStatusDot('status-tracker', status.tracker_receiving, 'Vision Tracker');
   setStatusDot('status-gc', status.gc_receiving, 'Game Controller');

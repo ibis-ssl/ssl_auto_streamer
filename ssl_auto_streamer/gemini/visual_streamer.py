@@ -4,7 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT.
 
-"""FieldVisualStreamer - Renders SSL field snapshots as images for Gemini 3.8 Live visual input."""
+"""FieldVisualStreamer - Renders SSL field snapshots as images for Gemini Live visual input."""
 
 import io
 import math
@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 
 class FieldVisualStreamer:
-    """Renders 2D bird's-eye view snapshots of the SSL field for Gemini 3.8 Live API."""
+    """Renders 2D bird's-eye view snapshots of the SSL field for Gemini."""
 
     def __init__(
         self,

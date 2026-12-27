@@ -20,7 +20,6 @@ import aiohttp
 import yaml
 from aiohttp import web
 
-from ssl_auto_streamer.gemini import ThinkingLevel
 
 from ssl_auto_streamer.audio_mode import (
     DEFAULT_AUDIO_OUTPUT_MODE,
@@ -298,7 +297,7 @@ class WebServer:
         )
         status = {
             "gemini_connected": self._gemini_client.is_connected(),
-            "gemini_model": getattr(getattr(self._gemini_client, "_config", None), "model", "gemini-3.8-live"),
+            "gemini_model": getattr(getattr(self._gemini_client, "_config", None), "model", "gemini-live-1"),
             "visual_stream_available": bool(self._visual_streamer and self._visual_streamer.is_available),
             "tracker_receiving": tracker_receiving,
             "gc_receiving": gc_receiving,
@@ -460,7 +459,6 @@ class WebServer:
                             text = data.get("text", "").strip()
                             if text:
                                 if self._gemini_client.is_connected():
-                                    await self._gemini_client.set_thinking_level(ThinkingLevel.MEDIUM)
                                     await self._gemini_client.send_text(text)
                                     logger.info(f"[user_text] -> Gemini: 「{text}」")
                                 else:
@@ -474,7 +472,6 @@ class WebServer:
                                         ptt_start = time.time()
                                         ptt_chunks = 0
                                         logger.info("[PTT] 録音開始")
-                                        await self._gemini_client.set_thinking_level(ThinkingLevel.MEDIUM)
                                     await self._gemini_client.send_audio(audio_data)
                                     ptt_chunks += 1
                                 else:
