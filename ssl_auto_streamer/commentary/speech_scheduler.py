@@ -10,8 +10,8 @@
 
 Live Interactions API は、発話中に input(mode="immediate") を受け取ると、その場で
 ターンを打ち切る。mode="queue" なら言い終わるまで待つが、溜まった要求を後から
-まとめたり捨てたりできず、実況が試合から遅れていく。そのため、イベントを検知するたびに素直に送信していると、
-SSL の定型セットプレー連鎖
+まとめたり捨てたりできず、実況が試合から遅れていく。そのため、イベントを検知する
+たびに素直に送信していると、SSL の定型セットプレー連鎖
     FOUL -> STOP -> BALL_PLACEMENT -> BALL_PLACEMENT_SUCCEEDED -> FREE_KICK
 のそれぞれが前の実況を殺してしまう。
 
@@ -26,6 +26,9 @@ input(mode="silent") は生成を起こさず、中断も発生させない。
 結果として、ひと続きのセットプレーは「1本のまとまった実況」になる。
 得点など本当に割り込むべき事象（BARGE_IN_PRIORITY 以上）だけが、この規律を破る。
 
+イベント以外の発話（開始挨拶、沈黙時の解説、運営の手動入力）も、すべてここを通る。
+別の経路から送ると、互いの発話を切り合うことになる。
+
 ## 待つことの代償と、その打ち切り
 
 「喋り終わるまで待つ」は、待たされた分だけ実況を試合から遅らせる。発話が長引く間に
@@ -38,11 +41,13 @@ input(mode="silent") は生成を起こさず、中断も発生させない。
 """
 
 import asyncio
-import json
 import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+from ssl_auto_streamer.commentary import prompts
+from ssl_auto_streamer.commentary.turn import Turn, TurnOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -103,20 +108,6 @@ DEFAULT_BACKLOG_EVENTS = 3
 # 立て直しの最小間隔。連発すると、立て直した実況まで自分で切ることになる。
 DEFAULT_CATCHUP_COOLDOWN = 8.0
 
-_CHAIN_INSTRUCTION = (
-    "直前までに渡した一連のセットプレーの流れを、最終的な状況を主にして2〜3文でまとめて"
-    "伝えてください。各段階を逐一読み上げず、「なぜ止まり、どう再開するか」が分かるように"
-    "1つの流れとして話すこと。最終的な状況（誰の、何で再開するか）を最初のひと息で言い切り、"
-    "そこに至った理由は後ろに回すこと。途中で断ち切られても要点が残るようにする。"
-)
-
-_CATCHUP_INSTRUCTION = (
-    "実況が試合の進行に遅れています。溜まっていた展開は逐一述べず、"
-    "最新の状況から実況を立て直してください。1〜2文で簡潔に。"
-    "「先ほどから」「その間に」といった前置きを付けず、いま起きていることを"
-    "最初のひと息で言い切ること。"
-)
-
 
 @dataclass
 class SpeechRequest:
@@ -124,8 +115,8 @@ class SpeechRequest:
 
     event_type: str
     priority: int
-    payload: Dict[str, Any]
-    trigger: str = "reflex"
+    # モデルに渡す文面。prompts の形式で、delivery は送るときに付ける。
+    message: Dict[str, Any]
     created_at: float = field(default_factory=time.time)
     # 同一 referee パケット由来のイベントをまとめるための識別子。
     packet_seq: Optional[int] = None
@@ -135,6 +126,10 @@ class SpeechRequest:
     team: Optional[str] = None
     # PASS_START と、その読み通りに通った PASS を対応づける識別子。
     pass_claim: Optional[int] = None
+
+    @property
+    def kind(self) -> str:
+        return self.message.get("kind", "event")
 
     @property
     def is_transient(self) -> bool:
@@ -174,11 +169,10 @@ class SpeechScheduler:
     def __init__(
         self,
         *,
-        send_context: Callable[[str], Awaitable[None]],
-        send_turn: Callable[[str, int], Awaitable[None]],
+        send_context: Callable[[str], Awaitable[Any]],
+        speak: Callable[[Turn], Awaitable[None]],
         is_speaking: Callable[[], bool],
         can_interrupt: Optional[Callable[[], bool]] = None,
-        clear_audio: Optional[Callable[[str], None]] = None,
         on_dropped: Optional[Callable[[str, float, str], None]] = None,
         on_chain_merged: Optional[Callable[[List[str], float], None]] = None,
         on_catchup: Optional[Callable[[List[str], float], None]] = None,
@@ -191,12 +185,11 @@ class SpeechScheduler:
         tick_interval: float = 0.1,
     ) -> None:
         self._send_context = send_context
-        self._send_turn = send_turn
+        self._speak = speak
         self._is_speaking = is_speaking
         # 断ち切る価値があるか（＝実際に音が出ているか）。要求しただけでまだ1バイトも
         # 返っていないターンを切っても、何も喋っていない発話を潰して要求し直すだけ。
         self._can_interrupt = can_interrupt or (lambda: True)
-        self._clear_audio = clear_audio
         self._on_dropped = on_dropped
         self._on_chain_merged = on_chain_merged
         self._on_catchup = on_catchup
@@ -218,6 +211,12 @@ class SpeechScheduler:
         self._pre_narrated: Dict[Tuple[str, Optional[str]], float] = {}
         # 最後に発話を要求した PASS_START の識別子
         self._narrated_pass_claim: Optional[int] = None
+        # 上の2つを語っているターン。最後まで語れなかったら、伝えていない扱いに戻す。
+        self._telling_turn_id: Optional[str] = None
+        # 運営がマイクで話している間は、実況を始めない
+        self._paused = False
+        # halt() のたびに増える。止める前に始まった投入を、次の試合に混ぜないため。
+        self._generation = 0
         self._lock = asyncio.Lock()
         self._task: Optional[asyncio.Task] = None
         self._running = False
@@ -274,26 +273,49 @@ class SpeechScheduler:
             self._task = asyncio.create_task(self._run())
             logger.info("SpeechScheduler started")
 
-    async def stop(self) -> None:
+    def halt(self) -> None:
+        """止めて、送信待ちと実況済みの記憶を捨てる。
+
+        次に start() したときは、最新の状況から始める。
+        """
+        self._generation += 1
         self._running = False
-        if self._task and not self._task.done():
+        self._paused = False
+        if self._task is not None:
             self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-        self._task = None
-        async with self._lock:
-            self._chain = None
-            self._queue.clear()
-            self._evicted_since = 0.0
+            self._task = None
+        self._chain = None
+        self._queue.clear()
+        self._evicted_since = 0.0
+        self._forget_narrated()
+
+    async def stop(self) -> None:
+        """止めて、実行中の処理が終わるまで待つ。"""
+        task = self._task
+        self.halt()
+        if task is not None:
+            await asyncio.wait({task})
         logger.info("SpeechScheduler stopped")
+
+    def pause(self) -> None:
+        self._paused = True
+
+    def resume(self) -> None:
+        self._paused = False
+
+    def on_turn_end(self, turn: Turn) -> None:
+        """発話の結果を受け取る。最後まで語れなかった内容は、伝わったことにしない。"""
+        if turn.id == self._telling_turn_id and turn.outcome is not TurnOutcome.COMPLETED:
+            self._forget_narrated()
 
     # -------------------------------------------------------------------- 投入
 
     async def submit(self, request: SpeechRequest) -> None:
         """イベントを投入する。送信タイミングはスケジューラが決める。"""
+        generation = self._generation
         async with self._lock:
+            if generation != self._generation:
+                return
             if request.event_type == "PASS" and request.pass_claim is not None:
                 if self.has_narrated_pass(request.pass_claim):
                     self._report_dropped(request, "covered_by_pass_start")
@@ -301,8 +323,11 @@ class SpeechScheduler:
                 # 読みを喋る前に結果が出た。予測は捨てて、結果のほうを伝える。
                 self._discard_pending_pass_start(request.pass_claim)
 
-            # 文脈は常に即座に届ける。mode=silent なので中断は起きない。
-            await self._push_context(request)
+            if request.kind == "event":
+                # 文脈は常に即座に届ける。mode=silent なので中断は起きない。
+                await self._push_context(request)
+                if generation != self._generation:
+                    return  # 文脈が届くのを待つ間に、この試合の実況は終わった
 
             if self._is_pre_narrated(request):
                 logger.info(
@@ -312,7 +337,7 @@ class SpeechScheduler:
                 self._report_dropped(request, "pre_narrated")
                 return
 
-            if request.priority >= BARGE_IN_PRIORITY:
+            if request.priority >= BARGE_IN_PRIORITY and not self._paused:
                 await self._barge_in(request)
                 return
 
@@ -327,6 +352,17 @@ class SpeechScheduler:
                 self._chain.steps.append(request)
 
             self._arm_hold_window(request)
+
+    async def offer(self, request: SpeechRequest) -> bool:
+        """空いていれば今すぐ喋らせる。空いていなければ、待たせずに断る。
+
+        沈黙を埋めるための発話に使う。待たせると、間を埋める意味がなくなる。
+        """
+        async with self._lock:
+            if self._paused or self.has_pending() or self._is_speaking():
+                return False
+            await self._emit([request], request.priority)
+            return True
 
     # ------------------------------------------------------------ 内部ヘルパ
 
@@ -358,6 +394,7 @@ class SpeechScheduler:
         """発話を断ち切った。最後まで伝わったとは言えないので、重複扱いをやめる。"""
         self._pre_narrated.clear()
         self._narrated_pass_claim = None
+        self._telling_turn_id = None
 
     def _continues_chain(self, request: SpeechRequest) -> bool:
         """この要求が、開いている連鎖の続きと言えるか。"""
@@ -396,10 +433,8 @@ class SpeechScheduler:
         )
 
     async def _push_context(self, request: SpeechRequest) -> None:
-        payload = dict(request.payload)
-        payload["delivery"] = "context"
         try:
-            await self._send_context(json.dumps(payload, ensure_ascii=False))
+            await self._send_context(prompts.to_json(prompts.as_context(request.message)))
         except Exception:
             logger.exception("Failed to push context for %s", request.event_type)
 
@@ -422,7 +457,6 @@ class SpeechScheduler:
         self._chain = None
         self._queue.clear()
         self._evicted_since = 0.0
-        self._discard_audio("barge_in_by_priority")
         self._forget_narrated()
         logger.info(
             "Barge-in by %s (priority=%d, discarding %d queued step(s))",
@@ -432,15 +466,8 @@ class SpeechScheduler:
         )
         for step in steps:
             self._report_dropped(step, "superseded_by_barge_in")
-        await self._emit([request], request.priority, merged=False)
-
-    def _discard_audio(self, reason: str) -> None:
-        if not self._clear_audio:
-            return
-        try:
-            self._clear_audio(reason)
-        except Exception:
-            logger.exception("clear_audio failed (reason=%s)", reason)
+        reason = "operator" if request.kind == "operator" else "barge_in_by_priority"
+        await self._emit([request], request.priority, interrupts_as=reason)
 
     def _pending_steps(self) -> List[SpeechRequest]:
         """送信待ちの要求を、発生順に並べて返す。"""
@@ -491,7 +518,6 @@ class SpeechScheduler:
         self._queue.clear()
         self._evicted_since = 0.0
         self._last_catchup_at = time.time()
-        self._discard_audio("catchup_backlog")
         self._forget_narrated()
 
         skipped = [s.event_type for s in steps if s is not latest]
@@ -515,7 +541,7 @@ class SpeechScheduler:
                 logger.exception("catchup callback failed")
 
         await self._emit(
-            [latest], latest.priority, merged=False, catchup=True, skipped=skipped
+            [latest], latest.priority, skipped=skipped, interrupts_as="catchup_backlog"
         )
 
     def _close_chain(self) -> None:
@@ -590,55 +616,49 @@ class SpeechScheduler:
             reason,
             " -> ".join(s.event_type for s in fresh),
         )
-        await self._emit(fresh, chain.max_priority, merged=merged)
+        await self._emit(fresh, chain.max_priority)
 
     async def _emit(
         self,
         steps: Sequence[SpeechRequest],
         priority: int,
-        merged: bool,
-        catchup: bool = False,
         skipped: Optional[List[str]] = None,
+        interrupts_as: str = "barge_in_by_priority",
     ) -> None:
+        """1本の発話を要求する。skipped があれば立て直し。"""
         final = steps[-1]
-
-        if merged:
-            payload: Dict[str, Any] = {
-                "mode": "reflex_chain",
-                "steps": [s.event_type for s in steps],
-                "final": final.payload.get("event", final.payload),
-                "instruction": _CHAIN_INSTRUCTION,
-            }
-            # 文体（INPLAY は単語、停止中は文章）は context.play_phase で切り替わる。
-            # まとめ送信でここを落とすと、再開直後の1本だけ文体が戻ってしまう。
-            context = final.payload.get("context")
-            if context:
-                payload["context"] = context
+        types = [s.event_type for s in steps]
+        if skipped is not None:
+            message = prompts.as_catchup(final.message, skipped)
+        elif len(steps) > 1:
+            message = prompts.as_sequence(final.message, types)
         else:
-            payload = dict(final.payload)
-
-        if catchup:
-            payload["catchup"] = True
-            # 飛ばした事象は種別だけ添える。詳細は発生時に context で渡してあるので、
-            # モデルは「触れずに進む」判断も「一言でまとめる」判断もできる。
-            payload["skipped"] = list(skipped or [])
-            # 立て直しの指示は、元の指示（自律解説など）より優先する。
-            # 遅れているときに長い解説を始めさせては本末転倒。
-            payload["instruction"] = _CATCHUP_INSTRUCTION
-
+            message = dict(final.message)
         if final.next_command:
-            payload["next_command"] = final.next_command
+            message["next_command"] = final.next_command
+        message = {"delivery": "speak", **message}
 
-        try:
-            await self._send_turn(json.dumps(payload, ensure_ascii=False), priority)
-        except Exception:
-            logger.exception("Failed to send turn for %s", final.event_type)
-            return
-
+        turn = Turn(
+            kind=message["kind"],
+            text=prompts.to_json(message),
+            payload=message,
+            event_type="+".join(types),
+            priority=priority,
+            interrupts_as=interrupts_as,
+        )
+        # 送信に失敗すると on_turn_end が先に届くので、要求の前に覚えておく
+        self._telling_turn_id = turn.id
         self._remember_pre_narration(final)
         for step in steps:
             if step.event_type == "PASS_START" and step.pass_claim is not None:
                 self._narrated_pass_claim = step.pass_claim
+
+        logger.info("Requesting speech for %s (%s)", turn.event_type, turn.id)
+        try:
+            await self._speak(turn)
+        except Exception:
+            logger.exception("Failed to request speech for %s", turn.event_type)
+            self._forget_narrated()
 
     def _remember_pre_narration(self, request: SpeechRequest) -> None:
         """next_command に触れた場合、その事象が実際に来ても二重に喋らないようにする。"""
@@ -664,7 +684,7 @@ class SpeechScheduler:
                 logger.exception("SpeechScheduler tick failed")
 
     async def _tick(self) -> None:
-        if self._chain is None and not self._queue:
+        if self._paused or (self._chain is None and not self._queue):
             return
         # 再生が続いている間は、後続を吸収しながら待つ。ここが中断を消す肝。
         if self._is_speaking():
@@ -681,7 +701,7 @@ class SpeechScheduler:
                 await self._catch_up(*pressure)
             return
         async with self._lock:
-            if self._is_speaking():
+            if self._paused or self._is_speaking():
                 return
             if self._queue:
                 # 先に閉じた分から順に片付ける

@@ -27,14 +27,8 @@ sys.path.insert(0, str(PROJECT_ROOT))
 from scripts.analyze_ai_session import parse_session_file, print_report  # noqa: E402
 
 
-def get_session_files(log_dir: Path) -> set:
-    """Get set of existing session file paths."""
-    return set(log_dir.glob("ai_session_*.jsonl"))
-
-
 def run_iteration(
     log_path: Path,
-    speed: float = 1.0,
     log_dir: Path = Path("logs/ai"),
     strict: bool = False,
     verbose: bool = False,
@@ -44,8 +38,8 @@ def run_iteration(
         print(f"Error: Target log file not found: {log_path}", file=sys.stderr)
         return 1
 
-    log_dir.mkdir(parents=True, exist_ok=True)
-    before_files = get_session_files(log_dir)
+    # 実行ごとに分ける。複数のログを同時に試しても、結果が混ざらない。
+    run_dir = log_dir.resolve() / f"iteration_{time.strftime('%Y%m%d_%H%M%S')}_{log_path.name.split('.')[0]}"
 
     cmd = [
         sys.executable,
@@ -59,6 +53,8 @@ def run_iteration(
         "0",
         "--audio-output-mode",
         "off",
+        "--ai-log-dir",
+        str(run_dir),
     ]
 
     print("=" * 80)
@@ -89,23 +85,11 @@ def run_iteration(
         print(f"Error: ssl-auto-streamer failed with code {proc.returncode}", file=sys.stderr)
         return proc.returncode
 
-    # Detect newly created session file
-    after_files = get_session_files(log_dir)
-    new_files = list(after_files - before_files)
-
-    if new_files:
-        new_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        session_file = new_files[0]
-    else:
-        # Fallback to the latest modified file
-        all_files = list(after_files)
-        if not all_files:
-            print(f"Error: No AI session logs found in {log_dir}", file=sys.stderr)
-            return 1
-        all_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        session_file = all_files[0]
-        print(f"[NOTE] No new session file detected; inspecting latest: {session_file.name}")
-
+    session_files = sorted(run_dir.glob("ai_session_*.jsonl"))
+    if not session_files:
+        print(f"Error: No AI session logs found in {run_dir}", file=sys.stderr)
+        return 1
+    session_file = session_files[-1]
     print(f"[INFO] Analyzing AI Activity Log: {session_file.name}\n")
     session_info = parse_session_file(session_file)
     summary = print_report(session_info, verbose=verbose)

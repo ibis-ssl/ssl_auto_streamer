@@ -1,7 +1,11 @@
 from ssl_auto_streamer.ssl import ssl_vision_detection_tracked_pb2 as tracked_pb
 from ssl_auto_streamer.ssl import ssl_vision_geometry_pb2 as geometry_pb
 from ssl_auto_streamer.ssl import ssl_gc_referee_message_pb2 as referee_pb
-from ssl_auto_streamer.statler.world_model_reader import WorldModelReader
+from ssl_auto_streamer.commentary.prompts import (
+    EVENT_PRIORITIES,
+    GOAL_REVIEW_INSTRUCTION,
+    PromptBuilder,
+)
 from ssl_auto_streamer.statler.world_model_writer import WorldModelWriter
 
 
@@ -155,24 +159,22 @@ def test_possible_goal_lifecycle_and_review_state():
     assert "ゴール判定・確認中" not in (writer.get_game_state_data().get("play_situation_detail") or "")
 
 
-def test_world_model_reader_handles_possible_goal_and_review():
+def test_prompts_handle_possible_goal_and_review():
     writer = WorldModelWriter()
-    reader = WorldModelReader(writer)
+    prompts = PromptBuilder(writer)
 
     # 得点に関わる事象は、実況中でも割り込んでよい最上位の優先度になる
-    pg_req = reader.generate_reflex("POSSIBLE_GOAL", {"by_team": "blue"})
-    assert pg_req.priority == 3
-    assert "ゴール判定中" in reader.to_gemini_json(pg_req)
+    assert EVENT_PRIORITIES["POSSIBLE_GOAL"] == 3
+    event = prompts.event("POSSIBLE_GOAL", {"by_team": "blue"})
+    assert "ゴール判定中" in event["event"]["hint"]
 
-    # When under review, analyst generates goal_under_review
+    # 審議中の解説は、判定を先取りさせない
     writer.add_event(
         "POSSIBLE_GOAL",
         {"primary_robot": {"id": 1, "team": "blue"}, "metadata": {"by_team": "blue"}},
     )
-    analysis_req = reader.generate_analysis()
-    assert analysis_req is not None
-    assert analysis_req.event_data["analysis_type"] == "goal_under_review"
-    assert "VAR" in analysis_req.event_data["instruction"]
+    assert prompts.analysis()["instruction"] == GOAL_REVIEW_INSTRUCTION
+    assert "VAR" in GOAL_REVIEW_INSTRUCTION
 
 
 def test_goal_inherits_shot_speed_and_calculates_distance_from_kick_location():

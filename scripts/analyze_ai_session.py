@@ -48,32 +48,26 @@ def split_sentences(text: str) -> List[str]:
 def inspect_turn_compliance(
     turn: Dict[str, Any],
     previous_turn: Optional[Dict[str, Any]] = None,
-    next_turn: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     """Check commentary compliance issues for a single turn."""
     issues = []
     full_text = turn.get("transcription", "")
     event_type = turn.get("event_type", "")
-    trigger = turn.get("trigger", "")
+    kind = turn.get("kind", "")
     status = turn.get("status", "")
 
-    if not full_text and status != "cancelled":
-        # initial_contextやteam_updateは発話を伴わないシステム設定送信のためスキップ
-        if trigger in ("initial_context", "team_update"):
-            return []
-        # 中断・キャンセルされたターン、または直後に優先イベントやteam_updateが来てキャンセルされた場合
-        if "interrupted" in status or (next_turn and (trigger == "analyst" or next_turn.get("trigger") == "team_update")):
-            return []
-        # Maybe no response or only tool calls
-        if not turn.get("tool_calls"):
-            issues.append("発話テキストなし（無応答の可能性）")
+    if status == "in_progress":
+        issues.append("終了の記録がない（Turn の管理漏れ）")
+    if status == "no_response":
+        issues.append("モデルが応答しなかった")
+    if not full_text:
         return issues
 
     sentences = split_sentences(full_text)
     sentence_count = len(sentences)
 
     # Rule 6: 1ターンあたり2〜3文以内（実況モードは原則1〜2文）
-    if trigger == "reflex" and sentence_count > 2:
+    if kind == "event" and turn.get("play_phase") == "INPLAY" and sentence_count > 2:
         issues.append(f"文数過多（実況モードで{sentence_count}文。原則1〜2文）")
     elif sentence_count > 3:
         issues.append(f"文数過多（{sentence_count}文。最大2〜3文）")
@@ -124,7 +118,6 @@ def parse_session_file(file_path: Path) -> Dict[str, Any]:
     """Parse JSONL session file into structured session data."""
     session_info: Dict[str, Any] = {
         "file": str(file_path),
-        "session_id": None,
         "model": None,
         "voice": None,
         "turns": {},
@@ -145,7 +138,6 @@ def parse_session_file(file_path: Path) -> Dict[str, Any]:
             event = record.get("event")
 
             if event == "session_start":
-                session_info["session_id"] = record.get("session_id")
                 session_info["model"] = record.get("model")
                 session_info["voice"] = record.get("voice")
                 session_info["thinking_level"] = record.get("thinking_level")
@@ -155,21 +147,16 @@ def parse_session_file(file_path: Path) -> Dict[str, Any]:
                 if t_id:
                     session_info["turns"].setdefault(t_id, {
                         "turn_id": t_id,
-                        "trigger": record.get("trigger"),
+                        "kind": record.get("kind"),
+                        "play_phase": ((record.get("payload") or {}).get("situation") or {}).get("play_phase"),
                         "event_type": record.get("event_type"),
                         "priority": record.get("priority"),
                         "payload": record.get("payload"),
                         "sent_at": record.get("ts"),
-                        "thoughts": [],
                         "transcriptions": [],
                         "tool_calls": [],
                         "status": "in_progress",
                     })
-
-            elif event == "thought":
-                t_id = record.get("turn_id")
-                if t_id and t_id in session_info["turns"]:
-                    session_info["turns"][t_id]["thoughts"].append(record.get("thought", ""))
 
             elif event == "transcription":
                 t_id = record.get("turn_id")
@@ -194,20 +181,21 @@ def parse_session_file(file_path: Path) -> Dict[str, Any]:
                     turn = session_info["turns"][t_id]
                     turn["transcription"] = record.get("transcription", "")
                     turn["audio_total_duration_ms"] = record.get("audio_total_duration_ms", 0)
-                    turn["audio_played_duration_ms"] = record.get("audio_played_duration_ms", 0)
-                    turn["completion_rate"] = record.get("completion_rate", 1.0)
                     turn["status"] = record.get("status")
                     turn["interrupted_reason"] = record.get("interrupted_reason")
-                    turn["played_text_estimate"] = record.get("played_text_estimate", "")
                     turn["latency_to_first_audio_ms"] = record.get("latency_to_first_audio_ms")
+
+            elif event == "playback_cut":
+                # 見込みの後に実測が届くので、最後の1件が残る
+                turn = session_info["turns"].get(record.get("turn_id"))
+                if turn:
+                    turn["cut"] = record
 
     # Finalize transcription: if empty or missing but transcription chunks arrived, use accumulated chunks
     for t_id, turn in session_info["turns"].items():
         accumulated = "".join(turn.get("transcriptions", [])).strip()
         if (not turn.get("transcription")) and accumulated:
             turn["transcription"] = accumulated
-            if not turn.get("played_text_estimate"):
-                turn["played_text_estimate"] = accumulated
 
     return session_info
 
@@ -220,7 +208,6 @@ def print_report(session_info: Dict[str, Any], verbose: bool = False) -> None:
     print("=" * 80)
     print(f" AI Activity Session Report: {Path(session_info['file']).name}")
     print("=" * 80)
-    print(f"Session ID    : {session_info.get('session_id') or 'N/A'}")
     print(f"Model         : {session_info.get('model') or 'N/A'}")
     print(f"Voice / Level : {session_info.get('voice')} / {session_info.get('thinking_level')}")
     print(f"Total Turns   : {total_turns}")
@@ -242,7 +229,8 @@ def print_report(session_info: Dict[str, Any], verbose: bool = False) -> None:
         status = turn.get("status", "unknown")
         if status == "completed":
             completed_count += 1
-        elif "interrupted" in status:
+        cut = turn.get("cut")
+        if cut or status == "interrupted":
             interrupted_count += 1
 
         ttfb = turn.get("latency_to_first_audio_ms")
@@ -250,41 +238,35 @@ def print_report(session_info: Dict[str, Any], verbose: bool = False) -> None:
             total_latency += ttfb
             latency_count += 1
 
-        next_turn = turns_list[idx][1] if idx < len(turns_list) else None
-        issues = inspect_turn_compliance(turn, previous_turn=prev_turn, next_turn=next_turn)
+        issues = inspect_turn_compliance(turn, previous_turn=prev_turn)
         if issues:
             all_issues.append((t_id, issues))
         prev_turn = turn
 
         # Turn header
-        trig = turn.get("trigger", "")
+        kind = turn.get("kind", "")
         ev = turn.get("event_type", "")
         prio = turn.get("priority", 1)
-        comp_rate = turn.get("completion_rate", 1.0)
-        dur_total = turn.get("audio_total_duration_ms", 0) / 1000.0
-        dur_played = turn.get("audio_played_duration_ms", 0) / 1000.0
-
         status_str = f"[{status.upper()}]"
-        if "interrupted" in status:
-            status_str = f"[{status.upper()} ({int(comp_rate * 100)}%再生: {dur_played:.1f}s/{dur_total:.1f}s, 原因: {turn.get('interrupted_reason')})]"
+        if cut:
+            total = turn.get("audio_total_duration_ms", 0) / 1000.0
+            played_s = cut["audio_played_duration_ms"] / 1000.0
+            status_str = (
+                f"[{status.upper()} / 再生を中断 ({int(cut['completion_rate'] * 100)}%再生: "
+                f"{played_s:.1f}s/{total:.1f}s, 原因: {cut['reason']})]"
+            )
 
-        print(f"\nTurn #{idx:02d} | ID: {t_id} | Trigger: {trig} | Event: {ev} (prio={prio})")
+        print(f"\nTurn #{idx:02d} | ID: {t_id} | Kind: {kind} | Event: {ev} (prio={prio})")
         print(f"Status        : {status_str} | TTFB: {ttfb} ms" if ttfb is not None else f"Status        : {status_str}")
 
         text = turn.get("transcription", "")
-        played = turn.get("played_text_estimate", "")
+        played = cut["played_text_estimate"] if cut else ""
         if text:
             print(f"Transcription : \"{text}\"")
             if played and played != text:
                 print(f"Played Est.   : \"{played}\"")
         else:
             print("Transcription : (なし)")
-
-        # Thoughts
-        if verbose and turn.get("thoughts"):
-            thought_full = "".join(turn["thoughts"]).strip()
-            if thought_full:
-                print(f"Thought       : {thought_full[:200]}..." if len(thought_full) > 200 else f"Thought       : {thought_full}")
 
         # Tool calls
         tool_calls = turn.get("tool_calls", [])
@@ -323,7 +305,6 @@ def print_report(session_info: Dict[str, Any], verbose: bool = False) -> None:
 
     return {
         "file": session_info.get("file"),
-        "session_id": session_info.get("session_id"),
         "total_turns": total_turns,
         "completed_count": completed_count,
         "interrupted_count": interrupted_count,
@@ -337,7 +318,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Analyze AI session logs for SSL auto streamer.")
     parser.add_argument("log_file", nargs="?", default=None, help="Path to ai_session_*.jsonl file")
     parser.add_argument("--log-dir", default="logs/ai", help="Directory containing AI session logs")
-    parser.add_argument("-v", "--verbose", action="store_true", help="Print full thoughts and tool outputs")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Print tool outputs")
 
     args = parser.parse_args()
 

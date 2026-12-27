@@ -4,7 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT.
 
-"""実況の発話タイミングを制御するモジュール。"""
+"""何を・いつ話すかを決め、聞き手に届けるまでを受け持つモジュール。"""
 
 from ssl_auto_streamer.commentary.speech_scheduler import (
     BARGE_IN_PRIORITY,
@@ -12,11 +12,10 @@ from ssl_auto_streamer.commentary.speech_scheduler import (
     DEFAULT_BACKLOG_EVENTS,
     DEFAULT_CATCHUP_COOLDOWN,
     SETPLAY_CHAIN,
-    STATE_EVENTS,
-    TRANSIENT_EVENTS,
-    SpeechScheduler,
     SpeechRequest,
+    SpeechScheduler,
 )
+from ssl_auto_streamer.commentary.turn import Turn, TurnOutcome, TurnState
 
 __all__ = [
     "BARGE_IN_PRIORITY",
@@ -24,8 +23,9 @@ __all__ = [
     "DEFAULT_BACKLOG_EVENTS",
     "DEFAULT_CATCHUP_COOLDOWN",
     "SETPLAY_CHAIN",
-    "STATE_EVENTS",
-    "TRANSIENT_EVENTS",
-    "SpeechScheduler",
     "SpeechRequest",
+    "SpeechScheduler",
+    "Turn",
+    "TurnOutcome",
+    "TurnState",
 ]

@@ -630,6 +630,11 @@ class WorldModelWriter:
 
     # ========== Function Calling Data Providers ==========
 
+    def has_events(self) -> bool:
+        """この試合で、もう何か起きたか。"""
+        with self._lock:
+            return bool(self._event_history)
+
     def is_goal_under_review(self) -> bool:
         """Return True if a goal is currently being reviewed / verified."""
         with self._lock:

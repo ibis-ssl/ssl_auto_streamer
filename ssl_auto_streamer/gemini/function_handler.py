@@ -4,7 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT.
 
-"""Function Call Handler for Gemini Live API."""
+"""実況モデルと分析モデルが使うツールの実装。"""
 
 import logging
 from typing import TYPE_CHECKING, Any, Dict, Optional
@@ -34,15 +34,6 @@ class FunctionHandler:
     def set_analysis_agent(self, agent: "AnalysisAgent") -> None:
         """AnalysisAgent を登録する。"""
         self._analysis_agent = agent
-
-    def set_context_data(
-        self, team_profiles: Optional[Dict[str, Any]] = None, ssl_rules: Optional[Dict[str, Any]] = None
-    ) -> None:
-        """チーム情報やルール定義を設定・更新する。"""
-        if team_profiles is not None:
-            self._team_profiles = team_profiles
-        if ssl_rules is not None:
-            self._ssl_rules = ssl_rules
 
     async def handle_async(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         """非同期関数呼び出しをハンドルする（request_analysis 対応）。"""

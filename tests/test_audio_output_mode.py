@@ -54,17 +54,11 @@ def test_load_config_normalizes_invalid_audio_output_mode(tmp_path):
     assert config["audio"]["output_mode"] == "server"
 
 
-class _FakeGeminiClient:
-    def is_connected(self):
-        return False
-
-
 def test_web_server_builds_pcm_audio_chunk_message(tmp_path):
     server = WebServer(
         host="127.0.0.1",
         port=0,
         writer=object(),
-        gemini_client=_FakeGeminiClient(),
         config={"audio": {"output_mode": "client"}},
         config_dir=tmp_path,
     )
@@ -84,7 +78,6 @@ def test_web_server_status_includes_audio_output_mode(tmp_path):
         host="127.0.0.1",
         port=0,
         writer=object(),
-        gemini_client=_FakeGeminiClient(),
         config={"audio": {"output_mode": "both"}},
         config_dir=tmp_path,
     )
@@ -100,7 +93,6 @@ def test_web_server_status_prefers_runtime_audio_output_mode(tmp_path):
         host="127.0.0.1",
         port=0,
         writer=object(),
-        gemini_client=_FakeGeminiClient(),
         config={"audio": {"output_mode": "client"}},
         config_dir=tmp_path,
         get_audio_output_mode=lambda: "server",
@@ -116,7 +108,6 @@ def test_web_server_status_uses_gc_port_status_as_receiving_signal(tmp_path):
         host="127.0.0.1",
         port=0,
         writer=object(),
-        gemini_client=_FakeGeminiClient(),
         config={},
         config_dir=tmp_path,
         get_port_status=lambda: {

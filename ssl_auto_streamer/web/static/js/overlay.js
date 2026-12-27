@@ -72,9 +72,9 @@ const audioOutputPlayer = new AudioOutputPlayer();
 // OBS オーバーレイだけで運用する場合、破棄量を報告するのはこちらだけになる。
 // ダッシュボードと同時に開いていても、どちらも同じ音声を再生しているので
 // サーバ側は最後に届いた値を使えばよい。
-audioOutputPlayer.setDiscardedCallback((discardedMs) => {
+audioOutputPlayer.setDiscardedCallback((discardedMs, turnId) => {
   if (wsClient) {
-    wsClient.send({ type: 'audio_discarded', discarded_ms: discardedMs });
+    wsClient.send({ type: 'audio_discarded', discarded_ms: discardedMs, turn_id: turnId });
   }
 });
 
@@ -132,7 +132,7 @@ function handleMessage(msg) {
     showTicker(msg.text, 'commentary', 7000);
   } else if (msg.type === 'transcription') {
     subtitleStreamer.appendChunk(msg.text, msg.turn_id);
-  } else if (msg.type === 'turn_complete') {
+  } else if (msg.type === 'turn_end') {
     subtitleStreamer.completeTurn(msg.turn_id);
   } else if (msg.type === 'overlay_control') {
     applyControl(msg);
@@ -140,7 +140,7 @@ function handleMessage(msg) {
     audioOutputPlayer.enqueue(msg);
   } else if (msg.type === 'output_audio_control') {
     if (msg.action === 'clear') {
-      audioOutputPlayer.clear();
+      audioOutputPlayer.clear(msg.turn_id);
       subtitleStreamer.clear();
     }
   } else if (msg.type === 'audio_output_status') {

@@ -180,64 +180,49 @@ def test_timed_packets_generator() -> None:
     assert len(packets) == 50
 
 
-def test_app_dynamic_replay_control() -> None:
-    """Test CommentaryApp dynamic start_replay, status, and stop_replay."""
-    from ssl_auto_streamer.app import CommentaryApp
+def test_replay_controller() -> None:
+    """前の試合を片付けてから流し、途中で止められること。"""
+    from ssl_auto_streamer.replay import ReplayController
 
-    config = {
-        "ssl": {},
-        "gemini": {"api_key": "test_dummy_key"},
-        "web": {"enabled": False},
-        "analysis_agent": {"enabled": False},
-    }
-    app = CommentaryApp(config)
-    assert not app.get_replay_status()["active"]
+    async def main():
+        seen = []
 
-    # Start replay with default speed (1.0x)
-    success = app.start_replay(log_path=str(SAMPLE_LOG_PATH))
-    assert success is True
-    status = app.get_replay_status()
-    assert status["active"] is True
-    assert status["speed"] == 1.0
+        async def begin_match():
+            await asyncio.sleep(0.02)
+            seen.append("begin")
 
-    # Stop replay
-    stopped = app.stop_replay()
-    assert stopped is True
-    assert not app.get_replay_status()["active"]
+        replay = ReplayController(
+            on_tracker=lambda f: seen.append("tracker"),
+            on_referee=lambda r: seen.append("referee"),
+            on_geometry=lambda g: None,
+            begin_match=begin_match,
+        )
+        assert not replay.stop()
+        assert not replay.start("/nonexistent.log.gz")
+        assert replay.start(str(SAMPLE_LOG_PATH))
+        await asyncio.sleep(0.3)
+        assert replay.status()["active"]
+        assert seen[0] == "begin" and len(seen) > 1
+        assert replay.stop()
+        assert not replay.status()["active"]
+        assert replay.start(), "ログの指定がなければサンプルを使う"
+        assert replay.stop()
 
-    # Start replay with legacy positional signature (log_path, speed, loop)
-    success_legacy = app.start_replay(str(SAMPLE_LOG_PATH), 1.0, False)
-    assert success_legacy is True
-    assert app.get_replay_status()["active"] is True
-    assert app.stop_replay() is True
+    asyncio.run(main())
 
 
-def test_get_available_scenarios() -> None:
-    """Test CommentaryApp.get_available_scenarios lists available replay scenarios."""
-    from ssl_auto_streamer.app import CommentaryApp
+def test_list_scenarios() -> None:
+    from ssl_auto_streamer.replay import list_scenarios
 
-    config = {
-        "ssl": {},
-        "gemini": {"api_key": "test_dummy_key"},
-        "web": {"enabled": False},
-        "analysis_agent": {"enabled": False},
-    }
-    app = CommentaryApp(config)
-    scenarios = app.get_available_scenarios()
-    assert len(scenarios) >= 8
-
-    # Ensure sample match and scenarios 7 & 8 are present
+    scenarios = list_scenarios()
     ids = [s["id"] for s in scenarios]
+    assert len(ids) == len(set(ids)) >= 8
     assert "sample_match" in ids
     assert "scenario_7_counter_attack_goal" in ids
     assert "scenario_8_tactical_foul_and_card" in ids
-
-    # All scenarios have required keys and point to existing files
+    assert scenarios[0]["recommended"]
     for sc in scenarios:
-        assert "id" in sc
-        assert "name" in sc
-        assert "path" in sc
-        assert Path(sc["path"]).exists()
+        assert sc["name"] and Path(sc["path"]).exists()
 
 
 def test_web_server_replay_scenarios_endpoint() -> None:
@@ -250,7 +235,6 @@ def test_web_server_replay_scenarios_endpoint() -> None:
         host="127.0.0.1",
         port=0,
         writer=MagicMock(),
-        gemini_client=MagicMock(),
         config={},
         config_dir=Path("/tmp"),
         get_replay_scenarios=lambda: [{"id": "test_sc", "name": "テストシナリオ"}],

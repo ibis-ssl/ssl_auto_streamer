@@ -10,9 +10,9 @@ const soundManager = new SoundManager();
 const audioOutputPlayer = new AudioOutputPlayer();
 // バージインで捨てた音声の長さをサーバへ返す。クライアント再生モードでは
 // サーバ側に破棄量が無く、これが無いと中断の実害を計測できない。
-audioOutputPlayer.setDiscardedCallback((discardedMs) => {
+audioOutputPlayer.setDiscardedCallback((discardedMs, turnId) => {
   if (wsClient) {
-    wsClient.send({ type: 'audio_discarded', discarded_ms: discardedMs });
+    wsClient.send({ type: 'audio_discarded', discarded_ms: discardedMs, turn_id: turnId });
   }
 });
 let streamingActive = false;
@@ -164,14 +164,21 @@ document.addEventListener('DOMContentLoaded', () => {
   const pttIndicator = document.getElementById('ptt-indicator');
   const pttLabel = document.getElementById('ptt-label');
 
-  function startPTT() {
+  async function startPTT() {
     if (audioCapture || pttStopping) return;
-    audioCapture = new AudioInputCapture({
+    const capture = new AudioInputCapture({
       onAudioChunk: (b64) => wsClient.send({ type: 'audio_chunk', data: b64 }),
     });
-    audioCapture.start();
-    pttIndicator.className = 'ptt-recording';
-    pttLabel.textContent = '🔴 録音中...';
+    audioCapture = capture;
+    // 実況を止めるのは、マイクが実際に使えると分かってから
+    if (await capture.start()) {
+      wsClient.send({ type: 'audio_start' });
+      pttIndicator.className = 'ptt-recording';
+      pttLabel.textContent = '🔴 録音中...';
+    } else if (audioCapture === capture) {
+      audioCapture = null;
+      pttLabel.textContent = '⚠️ マイクを使えません';
+    }
   }
 
   async function stopPTT() {
@@ -182,7 +189,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const capture = audioCapture;
     audioCapture = null;
-    await capture.stop();  // 1.5秒間無音をストリーミングしてから完了
+    await capture.stop();
 
     wsClient.send({ type: 'audio_end' });
     pttIndicator.className = 'ptt-idle';
@@ -317,15 +324,13 @@ function handleMessage(msg) {
     appendCommentary(msg);
   } else if (msg.type === 'transcription') {
     subtitleStreamer.appendChunk(msg.text, msg.turn_id);
-  } else if (msg.type === 'turn_complete') {
+  } else if (msg.type === 'turn_end') {
     subtitleStreamer.completeTurn(msg.turn_id);
-  } else if (msg.type === 'thought') {
-    updateThought(msg.text);
   } else if (msg.type === 'output_audio') {
     audioOutputPlayer.enqueue(msg);
   } else if (msg.type === 'output_audio_control') {
     if (msg.action === 'clear') {
-      audioOutputPlayer.clear();
+      audioOutputPlayer.clear(msg.turn_id);
       subtitleStreamer.clear();
     }
   } else if (msg.type === 'audio_output_status') {
@@ -736,26 +741,6 @@ const subtitleStreamer = new SubtitleStreamer({
 
 function updateTranscription(text, turnId) {
   subtitleStreamer.appendChunk(text, turnId);
-}
-
-let _thoughtClearTimer = null;
-function updateThought(text) {
-  const el = document.getElementById('thought-text');
-  if (!el) return;
-  if (text) {
-    el.textContent = text;
-    el.classList.add('active');
-  }
-  if (_thoughtClearTimer) clearTimeout(_thoughtClearTimer);
-  if (text) {
-    _thoughtClearTimer = setTimeout(() => {
-      const el2 = document.getElementById('thought-text');
-      if (el2) {
-        el2.textContent = '';
-        el2.classList.remove('active');
-      }
-    }, 12000);
-  }
 }
 
 // ===== Utilities =====

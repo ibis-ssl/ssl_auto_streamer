@@ -1,9 +1,8 @@
 /**
  * audio-input.js — マイク音声キャプチャ・PCM変換モジュール
  *
- * PTT用ストリーミング方式: 録音中はチャンク単位でコールバックを呼び出し、
- * stop() はPromiseを返す。マイクを1.5秒間継続して無音をストリーミングし、
- * Gemini VAD が「発話→無音」遷移を自然に検出できるようにする。
+ * PTT用ストリーミング方式: 録音中はチャンク単位でコールバックを呼び出す。
+ * 話し始めと話し終わりは audio_start / audio_end で明示するので、無音は送らない。
  */
 class AudioInputCapture {
   constructor({ onAudioChunk } = {}) {
@@ -13,10 +12,12 @@ class AudioInputCapture {
     this._processor = null;
     this._isCapturing = false;
     this._needsResample = false;
+    this._stopRequested = false;
   }
 
+  /** @returns {Promise<boolean>} 録音を始められたか */
   async start() {
-    if (this._isCapturing) return;
+    if (this._isCapturing) return true;
 
     try {
       this._stream = await navigator.mediaDevices.getUserMedia({
@@ -24,7 +25,12 @@ class AudioInputCapture {
       });
     } catch (e) {
       console.error('Microphone access denied:', e);
-      return;
+      return false;
+    }
+    if (this._stopRequested) {
+      this._stream.getTracks().forEach(t => t.stop());
+      this._stream = null;
+      return false;
     }
 
     this._audioContext = new AudioContext({ sampleRate: 16000 });
@@ -54,30 +60,20 @@ class AudioInputCapture {
     source.connect(this._processor);
     this._processor.connect(this._audioContext.destination);
     this._isCapturing = true;
+    return true;
   }
 
-  /**
-   * PTTリリース時に呼ぶ。マイクを1.5秒間継続して無音をストリーミングし、
-   * Gemini VAD が発話終了を検出できるようにしてからクリーンアップする。
-   * @returns {Promise<void>}
-   */
-  stop() {
-    return new Promise((resolve) => {
-      // マイクトラックを停止して実際の無音状態にする
-      if (this._stream) {
-        this._stream.getTracks().forEach(t => t.stop());
-      }
-
-      // onaudioprocess は AudioContext が生きている間継続して呼ばれる
-      // 1.5秒間ストリーミングを維持してから終了
-      setTimeout(() => {
-        this._isCapturing = false;
-        if (this._processor) { this._processor.disconnect(); this._processor = null; }
-        if (this._audioContext) { this._audioContext.close(); this._audioContext = null; }
-        this._stream = null;
-        resolve();
-      }, 1500);
-    });
+  /** PTTリリース時に呼ぶ。発話の終わりは、呼び出し側が audio_end で知らせる。 */
+  async stop() {
+    this._isCapturing = false;
+    // start() がマイクの許可を待っている間に離されることがある
+    this._stopRequested = true;
+    if (this._stream) {
+      this._stream.getTracks().forEach(t => t.stop());
+      this._stream = null;
+    }
+    if (this._processor) { this._processor.disconnect(); this._processor = null; }
+    if (this._audioContext) { await this._audioContext.close(); this._audioContext = null; }
   }
 
   get isCapturing() { return this._isCapturing; }

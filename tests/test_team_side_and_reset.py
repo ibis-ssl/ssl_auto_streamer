@@ -6,7 +6,6 @@
 
 """Unit tests for team side, relative location, and reset logic."""
 
-import pytest
 from ssl_auto_streamer.event_detector import EventDetector
 from ssl_auto_streamer.statler.world_model_writer import (
     DEFAULT_BLUE_TEAM_NAME,

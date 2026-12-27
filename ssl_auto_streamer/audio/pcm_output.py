@@ -25,7 +25,7 @@ BYTES_PER_FRAME = 2  # paInt16 = 2 bytes/sample
 
 class PcmAudioOutput:
     """
-    PCM Audio Output for Gemini Live API response.
+    モデルの音声（PCM）をサーバーのスピーカーで鳴らす。
 
     Accumulates incoming PCM chunks into a bytearray and feeds PyAudio
     in fixed-size blocks to avoid choppiness caused by variable chunk sizes.

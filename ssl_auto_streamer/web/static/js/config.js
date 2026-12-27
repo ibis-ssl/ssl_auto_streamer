@@ -26,7 +26,6 @@ function populateForm(cfg) {
   setVal('cfg-backlog-delay', commentary.backlog_delay ?? '');
   setVal('cfg-backlog-events', commentary.backlog_events ?? '');
   setVal('cfg-catchup-cooldown', commentary.catchup_cooldown ?? '');
-  setVal('cfg-update-rate', commentary.writer_update_rate || '');
 
   setVal('cfg-gemini-model', gemini.model || '');
   setVal('cfg-analysis-model', analysisAgent.model || '');
@@ -53,7 +52,6 @@ async function applyConfig() {
       backlog_delay: getNum('cfg-backlog-delay'),
       backlog_events: getNum('cfg-backlog-events'),
       catchup_cooldown: getNum('cfg-catchup-cooldown'),
-      writer_update_rate: parseFloat(getVal('cfg-update-rate')) || undefined,
     },
     gemini: {
       model: getVal('cfg-gemini-model'),

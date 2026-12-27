@@ -14,38 +14,37 @@ SSL Vision TrackerとGame Controllerから試合データをUDPマルチキャ�
 - **OBS 配信オーバーレイ** - スコアボード等をブラウザソースとしてOBSに組み込み可能
 - **チームプロファイル** - SSLチームの特徴・読み方・プレースタイルのデータベースを初期コンテキストとしてAIに提供
 - **非同期ツール実行** - 試合データや統計の照会を裏側で実行し、結果を実況・解説に反映
-- **リアルタイム視覚入力 (Visual Streamer)** - 2Dフィールド鳥瞰画像をLive APIへストリーミングし、ロボットの配置やオープンスペースを視覚的に直接把握
+- **リアルタイム視覚入力 (Visual Streamer)** - 2Dフィールド鳥瞰画像をLive Interactions APIへストリーミングし、ロボットの配置やオープンスペースを視覚的に直接把握
 
 ## アーキテクチャ
 
-Statlerパターン（Writer/Reader分離）とGemini Live Interactions APIのマルチモーダルパイプラインを採用しています。
+実況と試合分析の両方で Gemini Interactions API を使います。実況は Live Interactions API（WebSocket）、分析は通常の Interactions API です。
 
 ```
-SSL Vision Tracker (UDP 224.5.23.2:11010)
-        |
-        +───────────────+
-        |               v
-        v        FieldVisualStreamer ──> (JPEGフレーム 1fps)
-  TrackerClient ──> WorldModelWriter               |
-                            |                      v
-Game Controller (UDP)       v          Live Interactions API (WebSocket)
-        |           WorldModelReader ──> (ノンブロッキング実況・ツール実行)
-        v                   |                      |
-     GCClient ──> EventDetector                    v
-                                             PcmAudioOutput
-                                            (PyAudio 24kHz)
-                                                    |
-                                             スピーカー再生
+SSL Vision / Tracker / Game Controller (UDP)  または  ログのリプレイ
+        │
+        ├─> WorldModelWriter  いまの試合の状態 ─┬─> FunctionHandler      モデルが呼ぶツール
+        │                                       └─> FieldVisualStreamer  鳥瞰図 (1 fps)
+        └─> EventDetector     起きた事象
+                │
+           Commentator        何を話すか（事象・沈黙時の解説・挨拶・運営の入力）
+                │
+           SpeechScheduler    いつ話すか（発話を要求する唯一の経路）
+                │
+           Voice ──> LiveSession   生成。1つの interaction と寿命が同じ
+                │        ↑ 作成・作り直し: SessionSupervisor
+                └──> AudioPlayer   再生（サーバーのスピーカー / ブラウザ）
 ```
 
-**データフロー**:
-1. UDP受信 → protobufデコード → WorldModelWriter（ゲーム状態更新）+ EventDetector（イベント検出）
-2. FieldVisualStreamer → 2Dフィールド鳥瞰フレームを生成し、Gemini Live APIに視覚ストリーミング
-3. イベント発生時 → WorldModelReader がリフレックス実況リクエスト生成 → Gemini送信
-4. 静寂時（5秒以上）→ アナリストモードへ切替 → 戦術解説
-5. バックグラウンドツール実行 → 実況を止めずに裏側でデータ照会を行い、結果を自然に解説へ統合
-6. Gemini → PCM音声データをWebSocketで返却 → PcmAudioOutputで再生
-7. Web UI → WebSocket 5Hzでゲーム状態と視覚入力をブロードキャスト
+**設計の要点**:
+
+- **発話は Turn で追う** — 音声・字幕・ツール呼び出し・終了の通知は、すべて同じ `Turn` を伴います。要求した Turn は、完了・割り込み・置き換え・未送信・応答なしのどれかで必ず1回終わります（`commentary/turn.py`）。
+- **発話中に要求を送らない** — 送るとその発話が切れるためです。事象は発話を伴わない文脈としてすぐに渡し、発話の要求は1本にまとめて、話し終えてから送ります。得点など一部の事象と運営の入力だけが割り込みます（`commentary/speech_scheduler.py`）。
+- **切断には2段階で備える** — 一時的な切断では同じ interaction に復帰し、文脈を保ちます。復帰できなければ、いまの試合状況を渡して新しいセッションを作ります。
+- **試合ごとにセッションを分ける** — リプレイを切り替えると、前の試合の文脈を持たないセッションに替わります。
+- **モデルに渡す文面は1か所で作る** — `commentary/prompts.py`。形式の説明は `config/system_instruction.md` にもあります。
+
+API の、文書にない挙動は `gemini/live_session.py` の冒頭にまとめています。
 
 ## 必要条件
 
@@ -78,10 +77,7 @@ export GEMINI_API_KEY=your_api_key
 make run
 
 # CLIオプションで指定する場合
-uv run ssl-auto-streamer \
-  --gemini-api-key YOUR_KEY \
-  --our-team-color blue \
-  --our-team-name ibis
+uv run ssl-auto-streamer --gemini-api-key YOUR_KEY
 ```
 
 **CLIオプション一覧**:
@@ -90,14 +86,20 @@ uv run ssl-auto-streamer \
 |---|---|---|
 | `--config` | `config/config.yaml` | 設定YAMLファイルパス |
 | `--gemini-api-key` | - | Gemini APIキー（環境変数 `GEMINI_API_KEY` も可） |
-| `--our-team-color` | `blue` | 自チームの色（`blue`/`yellow`） |
-| `--our-team-name` | `ibis` | 自チーム名 |
 | `--tracker-addr` | `224.5.23.2` | SSL Vision Trackerアドレス |
-| `--tracker-port` | `11010` | SSL Vision Trackerポート |
+| `--tracker-ports` | `10010 11010` | SSL Vision Trackerポート（2つ） |
 | `--gc-addr` | `224.5.23.1` | Game Controllerアドレス |
-| `--gc-port` | `11003` | Game Controllerポート |
+| `--gc-ports` | `10003 11003` | Game Controllerポート（2つ） |
+| `--vision-addr` | `224.5.23.1` | SSL Visionアドレス |
+| `--vision-ports` | `10006 10020` | SSL Visionポート（2つ） |
 | `--web-port` | `8080` | Web UIポート（`0`で無効化） |
 | `--log-level` | `INFO` | ログレベル |
+| `--auto-start` | - | 起動と同時に実況を開始 |
+| `--replay-log` | - | UDPの代わりにログを再生（等倍速） |
+| `--replay-loop` | - | ログを繰り返し再生 |
+| `--exit-on-replay-finish` | - | 再生が終わったら終了 |
+| `--audio-output-mode` | `server` | `server` / `client` / `both` / `off` |
+| `--ai-log-dir` | `logs/ai` | AIログの保存先 |
 
 ### Docker実行
 
@@ -116,34 +118,40 @@ docker run \
 `config/config.yaml` で設定を管理します。
 
 ```yaml
-gemini:
+gemini:                    # 次に実況を開始したときに反映
   api_key: ''              # 空文字の場合は GEMINI_API_KEY 環境変数から取得
   model: gemini-live-1     # 音声実況用モデル (Live Interactions API)
-  thinking_level: minimal  # minimal / low / medium / high（セッション開始時に固定）
+  thinking_level: minimal  # minimal / low / medium / high
   output_transcription: true
-  sample_rate: 24000       # 音声サンプルレート (Hz)
+  visual_stream:
+    enabled: true
+    fps: 1.0               # API の上限は 1.0
 
 analysis_agent:
   enabled: true
-  model: gemini-3.5-flash-lite  # 試合分析用 超高速モデル (350 tok/s)
-  timeout_seconds: 5
+  model: gemini-3.5-flash-lite  # 試合分析用モデル (Interactions API)
+  timeout_seconds: 5       # ツールの往復を含む、分析全体の制限時間
+  max_output_tokens: 512
 
 ssl:
   tracker_addr: 224.5.23.2
-  tracker_port: 11010
+  tracker_ports: [10010, 11010]
   gc_addr: 224.5.23.1
-  gc_port: 11003
-  our_team_color: blue     # blue / yellow
-  our_team_name: ibis
+  gc_ports: [10003, 11003]
+  vision_addr: 224.5.23.1
+  vision_ports: [10006, 10020]
 
-commentary:
-  mode: reflex_analyst     # 実況モード
-  analyst_silence_threshold: 5  # 解説モードに切替えるまでの無音時間（秒）
-  writer_update_rate: 1    # ワールドモデル更新レート (Hz)
+commentary:                # Web UI から即時反映
+  analyst_silence_threshold: 8  # 解説を始めるまでの無音時間（秒）
+  chain_hold_window: 2.0   # 一連のセットプレーをまとめるために待つ時間（秒）
+  max_chain_hold: 4.0      # まとめるために待つ上限（秒）
+  backlog_delay: 6.0       # 実況がこれ以上遅れ、
+  backlog_events: 3        # この件数以上溜まったら、最新の状況から立て直す
+  catchup_cooldown: 8.0    # 立て直しの最小間隔（秒）
 
 audio:
   device: ''               # 空文字でデフォルト出力デバイスを使用
-  output_mode: server      # server / client / both / off（Web UIから即時反映）
+  output_mode: client      # server / client / both / off（Web UIから即時反映）
 ```
 
 その他の設定ファイル:
@@ -165,9 +173,9 @@ audio:
 - 実況パイプラインの手動開始/停止
 - `audio.output_mode: client` / `both` 時のブラウザ音声再生（OBSオーバーレイ側でも再生）
 - OBSオーバーレイへのフィールド表示切り替え
-- チームカラー・チーム名の変更
+- テキストとマイク（スペースキー長押し）による、実況への指示や質問
 
-**OBS配信オーバーレイ**: `http://localhost:8080/overlay.html` をOBSのブラウザソースに追加することで、スコアボード等を配信に重ねることができます。
+**OBS配信オーバーレイ**: `http://localhost:8080/overlay` をOBSのブラウザソースに追加することで、スコアボード等を配信に重ねることができます。
 
 ## テスト・ログリプレイ
 
@@ -182,7 +190,7 @@ UDP不要で、ログファイルから直接データを読み込んでWeb UI�
 make replay
 
 # または任意のログファイルを指定して実行
-uv run ssl-auto-streamer --replay-log /path/to/match.log.gz --replay-speed 1.0
+uv run ssl-auto-streamer --replay-log /path/to/match.log.gz
 ```
 
 ### 2. UDP送信ツール (`ssl-log-player`)
@@ -240,6 +248,13 @@ make test
 
 # ログリプレイテストのみ実行
 make test-log
+
+# ログを実況させ、結果を集計（Gemini API を使用）
+make iterate SAMPLE_LOG=tests/data/sample_match.log.gz
+
+# 記録済みセッションの集計
+uv run python scripts/analyze_ai_session.py
+uv run python scripts/analyze_interrupts.py
 ```
 
 ## ライセンス
