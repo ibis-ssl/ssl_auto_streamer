@@ -513,6 +513,7 @@ class WebServer:
             return web.json_response({"error": "Invalid JSON"}, status=400)
 
         restart_required: List[str] = []
+        warnings: List[str] = []
 
         # SSL settings — runtime reflectable
         if "ssl" in data:
@@ -534,7 +535,11 @@ class WebServer:
                 restart_required.append("gemini.model")
             if "api_key" in gemini_data and gemini_data["api_key"] not in ("***", ""):
                 self._config["gemini"]["api_key"] = gemini_data["api_key"]
-                restart_required.append("gemini.api_key")
+                # キーは YAML に保存しないので、再起動しても引き継がれない
+                warnings.append(
+                    "APIキーは設定ファイルに保存されません。"
+                    "環境変数 GEMINI_API_KEY に設定して再起動してください"
+                )
 
         # Audio settings — require restart
         if "audio" in data:
@@ -561,14 +566,23 @@ class WebServer:
             save_cfg = copy.deepcopy(
                 {k: v for k, v in self._config.items() if k != "web"}
             )
-            if save_cfg.get("gemini", {}).get("api_key") == "***":
-                save_cfg["gemini"]["api_key"] = ""
+            # config.yaml は git 管理下なので、環境変数や CLI 引数から
+            # 読み込んだキーを書き出さない
+            for section in ("gemini", "analysis_agent"):
+                if (save_cfg.get(section) or {}).get("api_key"):
+                    save_cfg[section]["api_key"] = ""
             with open(config_path, "w", encoding="utf-8") as f:
                 yaml.dump(save_cfg, f, allow_unicode=True, default_flow_style=False)
         except Exception as e:
             logger.warning(f"Failed to save config: {e}")
 
-        return web.json_response({"success": True, "restart_required": restart_required})
+        return web.json_response(
+            {
+                "success": True,
+                "restart_required": restart_required,
+                "warnings": warnings,
+            }
+        )
 
     async def _handle_streaming_start(self, request: web.Request) -> web.Response:
         """Start the commentary pipeline."""
