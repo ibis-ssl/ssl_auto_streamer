@@ -85,8 +85,12 @@ async function applyConfig() {
     });
     const data = await res.json();
     if (data.success) {
+      const notes = [...(data.warnings || [])];
       if (data.restart_required && data.restart_required.length > 0) {
-        resultEl.textContent = `適用しました（再起動が必要な設定: ${data.restart_required.join(', ')}）`;
+        notes.push(`再起動が必要な設定: ${data.restart_required.join(', ')}`);
+      }
+      if (notes.length > 0) {
+        resultEl.textContent = `適用しました（${notes.join(' / ')}）`;
         resultEl.className = 'warn';
       } else {
         resultEl.textContent = '設定を適用しました';

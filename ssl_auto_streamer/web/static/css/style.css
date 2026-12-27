@@ -1310,6 +1310,10 @@ input[type="text"]:focus {
   overflow-y: auto;
 }
 
+#settings.active {
+  display: block;
+}
+
 .settings-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
